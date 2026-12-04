@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.10)
 
 # Single source of truth for the version. Passed to the code as RADTUNE_VERSION
 # so the banner and --usage text can never drift from the released tag again.
-project(RadTune VERSION 1.4.0)
+project(RadTune VERSION 1.4.1)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

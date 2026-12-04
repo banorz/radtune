@@ -3,7 +3,9 @@
 All notable changes to RadTune are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.4.1] - 2026-12-04
+
+`-load` now applies the fan curve stored in an Adrenalin profile.
 
 ### Fixed
 - **`-load` now applies the profile's fan curve** (#13). Adrenalin stores it as
@@ -18,6 +20,9 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 - `-load` prints the profile feature IDs it does **not** apply, so a profile is
   never assumed to have taken effect in full.
+
+### Changed
+- Built against ADLX SDK 1.5 (was 1.4).
 
 ## [1.4.0] - 2026-10-07
 

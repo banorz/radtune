@@ -13,8 +13,8 @@ This is a locally-built desktop tool — there is no server deploy. "Deploy" her
 ## Gotcha #1 — the ADLX SDK is a git submodule
 
 `adlx_sdk/` is a **git submodule** pinned to the official GPUOpen ADLX repo
-(`https://github.com/GPUOpen-LibrariesAndSDKs/ADLX.git`) at **V1.4** (commit
-`36d37dab`). It is NOT copied into this repo's history — the build resolves
+(`https://github.com/GPUOpen-LibrariesAndSDKs/ADLX.git`) at **V1.5** (commit
+`d9f04a9b`). It is NOT copied into this repo's history — the build resolves
 `ADLX_INCLUDE_DIR = adlx_sdk/SDK/Include` from the checked-out submodule.
 
 Fetch it before building:
