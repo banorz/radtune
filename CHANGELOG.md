@@ -3,6 +3,69 @@
 All notable changes to RadTune are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Display color settings** (#1). `-set display=N|all` with `colortemp=` (K),
+  `brightness=`, `contrast=`, `saturation=` and `hue=` sets Adrenalin's "Custom
+  Color" values per display; `-displays` lists the displays with their current
+  values and ranges. With more than one display connected `display=` is
+  required. Values are checked against the display's range and step and read
+  back after writing, like every other setting. Display keys can be combined
+  with GPU tuning in one `-set`, so `-schedule` restores them too.
+- **Color depth and pixel format** (#1): `-set display=N colordepth=6|8|10|12|14|16`
+  and `pixelformat=rgb|rgb-limited|ycbcr444|ycbcr422|ycbcr420`. Only values the
+  driver lists for that display are written. Run from a console, a change asks
+  for **Y within 15 seconds** and restores the previous setting otherwise, in
+  case the screen went black; `confirm=0` skips the question.
+- **Several displays in one command.** `display=` opens a group, so
+  `-set display=0 colortemp=5500 display=1 colortemp=6500` gives each monitor
+  its own settings - and one scheduled task can restore all of them together
+  with the GPU tuning. A display can be named instead of numbered
+  (`display=34M2C3500L`). Display groups are also accepted after `-load`. A
+  display that is not connected is skipped; everything else is still applied.
+- **GUI: Display tab** - per-monitor sliders, color depth and pixel format, with
+  a keep-or-revert countdown after a signal change.
+- `-getdisplay [display=N|all]`: machine-readable display values for the GUI.
+- **RadTune profiles.** `-saveprofile <file> -set ...` writes a command's
+  settings to a text file - the arguments of `-set`, one per line, `#` for
+  comments - and `-load <file>` applies it, with the same checks as `-set`. One
+  file can hold several GPUs and displays. `-load` tells a RadTune profile from
+  an Adrenalin XML by its content. `-readprofile <file>` prints what a profile
+  of either kind asks for without applying anything.
+- **GUI: Profile tab.** **Save profile...** writes what you tick (GPU tuning,
+  fan, each display) to a RadTune profile. **Load profile...** opens a RadTune
+  profile or an Adrenalin XML and puts its GPU values into the Tuning and Fan
+  tabs and asks whether to apply the whole profile now (GPU, fan, displays,
+  other GPUs) or leave the values in the tabs to be checked first. Signal
+  changes get the keep-or-revert countdown. **Leave the fan curve as it is** is the CLI's
+  `fancurve=skip`, which the GUI could not pass until now.
+- **Several GPUs in one command.** `gpu=` opens a group, so
+  `-set gpu=0 volt=-50 gpu=1 volt=-30` tunes each card with its own values and
+  one scheduled task covers them all. After `-load`, the first `gpu=` is the
+  card the profile goes to and later `gpu=N` groups carry plain values for the
+  other cards. The GUI's Schedule tab lists every GPU. Not yet run on a
+  machine with two AMD GPUs.
+
+### Changed
+- **GUI: scheduling moved to its own Schedule tab.** It lists what the task
+  re-applies - GPU tuning, fan, and each display, each with its own box -
+  instead of living under the Tuning and Fan tabs.
+  Tuning and fan can be scheduled separately (only the fan curve, or
+  everything but the fans).
+- **GUI: Apply covers the tab on screen.** The button under Tuning and Fan is
+  now **Apply tuning** / **Apply fan** and sends only that tab's values; it
+  used to send both tabs, including a value typed on the other one and
+  forgotten there.
+- **GUI: the Source selector on the Tuning tab is gone.** Profiles are loaded
+  from the Profile tab into the form, so Apply and **Create schedule**
+  always work from the values on screen. A schedule created from the GUI
+  therefore holds a copy of the values instead of a `-load <file>` command;
+  existing tasks are not touched, and the CLI can still schedule `-load`.
+- A `gpu=` index that is not present is now reported and skipped instead of
+  stopping the whole command, so display settings (and other GPUs) in the same
+  command are still applied. The exit code is still 1.
+
 ## [1.5.0] - 2026-12-21
 
 `-load` now applies the core clocks and VRAM frequency of an Adrenalin profile.

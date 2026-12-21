@@ -15,7 +15,10 @@ Registers a Windows Task Scheduler task named `RadTune` that re-runs a chosen ap
 ```bash
 RadTune -schedule logon      -set gpu=0 core=2500 volt=1050
 RadTune -schedule startup    -load "C:\profile.xml"
+RadTune -schedule logon      -load "C:\my.radtune"     # a RadTune profile: the task re-reads the file every time it fires
 RadTune -schedule daily=09:00 -set core=2500 power=15
+RadTune -schedule logon      -set volt=-50 display=AQ16TH colortemp=5500 display=1 colortemp=6500   # GPU + per-display settings in ONE task
+RadTune -schedule logon      -set gpu=0 volt=-50 gpu=1 volt=-30   # several GPUs in ONE task
 RadTune -schedule status     # schtasks /query
 RadTune -schedule remove     # schtasks /delete
 ```
@@ -37,5 +40,5 @@ Supported triggers today: `logon`, `startup` (BootTrigger), `daily=HH:MM`. Only 
 The agreed direction — **the CLI stays the engine; everything else is a frontend that shells out to `RadTune.exe`.** Do not fuse ADLX logic into the GUI or watchdog.
 
 1. **`-schedule` CLI verb** — done (this file).
-2. **GUI** — done: `RadTuneGUI.exe`, a native Win32 frontend (see [architecture.md](architecture.md#gui--guiradtuneguicpp)). Builds `-set` / `-load` / `-get` commands and drives `-schedule`, shelling out to `RadTune.exe`. Chose plain Win32 over Dear ImGui (zero extra dependencies, builds with the stock toolchain). It can read current values back (`-get`) and remembers the form in the registry (`HKCU\Software\RadTune`). Still open: exporting the desired state to a shared `radtune.json` that the watchdog can consume (the registry store is GUI-local).
+2. **GUI** — done: `RadTuneGUI.exe`, a native Win32 frontend (see [architecture.md](architecture.md#gui--guiradtuneguicpp)). Builds `-set` / `-get` commands and drives `-schedule`, shelling out to `RadTune.exe`. Its schedules are always `-set` with a copy of the values (profiles are loaded into the form first - Profile tab), never `-load <file>`. Chose plain Win32 over Dear ImGui (zero extra dependencies, builds with the stock toolchain). It can read current values back (`-get`) and remembers the form in the registry (`HKCU\Software\RadTune`). The desired state can now be exported: the Profile tab / `-saveprofile` write a RadTune profile (`-set` arguments, one per line) and `-readprofile` prints one back - a watchdog can consume that instead of a new `radtune.json` (the registry store is GUI-local).
 3. **Anti-reset watchdog** (highest differentiation) — a resident process launched at logon *via the same `-schedule`*. Loop: read current ADLX values (same calls as `ShowGPUSettings()`), compare against the desired `radtune.json`, and re-apply when a **reset signature** is detected (all values back to default/0) — not on every deviation, otherwise it fights the user's intentional Adrenalin changes. Optionally react instantly via ADLX tuning-changed events (`IADLXGPUTuningChangedListener`) or by watching the `amdkmdag` TDR entry in the System event log, instead of waiting for the poll tick.
