@@ -18,6 +18,20 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   driver lists for that display are written. Run from a console, a change asks
   for **Y within 15 seconds** and restores the previous setting otherwise, in
   case the screen went black; `confirm=0` skips the question.
+- **Several displays in one command.** `display=` opens a group, so
+  `-set display=0 colortemp=5500 display=1 colortemp=6500` gives each monitor
+  its own settings - and one scheduled task can restore all of them together
+  with the GPU tuning. A display can be named instead of numbered
+  (`display=34M2C3500L`). Display groups are also accepted after `-load`. A
+  display that is not connected is skipped; everything else is still applied.
+- **GUI: Display tab** - per-monitor sliders, color depth and pixel format, with
+  a keep-or-revert countdown after a signal change.
+- `-getdisplay [display=N|all]`: machine-readable display values for the GUI.
+
+### Changed
+- **GUI: scheduling moved to its own Schedule tab.** It lists what the task
+  re-applies - GPU tuning and fan, and each display - instead of living under
+  the Tuning and Fan tabs. Those keep **Apply now**.
 
 ## [1.5.0] - 2026-12-21
 

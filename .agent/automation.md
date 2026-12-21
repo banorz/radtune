@@ -16,6 +16,7 @@ Registers a Windows Task Scheduler task named `RadTune` that re-runs a chosen ap
 RadTune -schedule logon      -set gpu=0 core=2500 volt=1050
 RadTune -schedule startup    -load "C:\profile.xml"
 RadTune -schedule daily=09:00 -set core=2500 power=15
+RadTune -schedule logon      -set volt=-50 display=AQ16TH colortemp=5500 display=1 colortemp=6500   # GPU + per-display settings in ONE task
 RadTune -schedule status     # schtasks /query
 RadTune -schedule remove     # schtasks /delete
 ```

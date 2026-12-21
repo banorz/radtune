@@ -26,7 +26,8 @@ RadTune -list                                        # GPUs, current tuning, val
 RadTune -set gpu=0 core=-100 volt=-50 vram=2600 memtiming=fast power=10 zerorpm=1
 RadTune -set fancurve=30:15,50:32,62:49,74:66,83:100 # fan curve, temp C : speed % (RDNA4: 5 points)
 RadTune -displays                                    # displays with current color values + ranges (read-only)
-RadTune -set display=0 colortemp=5500 brightness=0   # per-DISPLAY color (display=N|all; required with 2+ displays)
+RadTune -set display=0 colortemp=5500 display=1 colortemp=6500   # per-DISPLAY color; display=N|NAME|all opens a group, repeatable
+RadTune -getdisplay display=N|all                    # machine-readable display values (GUI Display / Schedule tabs)
 RadTune -set display=1 colordepth=10 pixelformat=rgb # video signal; console asks Y within 15 s or restores (confirm=0 skips)
 RadTune -monitor gpu=0 [watch=1000]                  # live telemetry (real clocks/temps/fan/power)
 RadTune -load "C:\profile.xml" [gpu=N] [fancurve=skip]  # apply an Adrenalin XML profile (volt, power, core clocks, VRAM, fan curve)

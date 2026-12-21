@@ -129,7 +129,7 @@ RadTune.exe -set display=0 colortemp=5500
 # Same values on every display
 RadTune.exe -set display=all colortemp=6500 brightness=0 contrast=100 saturation=100 hue=0
 ```
-With more than one display connected, `display=N` or `display=all` is required — RadTune does not guess which screen you mean. Display keys can be mixed with GPU tuning in one `-set` (and therefore in one `-schedule`). As with every other setting, a value out of range or off the display's step is refused, and each write is read back.
+With more than one display connected, `display=` is required — RadTune does not guess which screen you mean. As with every other setting, a value out of range or off the display's step is refused, and each write is read back.
 
 **Color depth and pixel format** change the video signal itself:
 ```bash
@@ -140,6 +140,21 @@ RadTune.exe -set display=1 colordepth=10
 RadTune.exe -set display=1 pixelformat=ycbcr444
 ```
 RadTune only writes a value the driver lists as supported for that display (the `supported:` column of `-displays`). Because a signal the cable or monitor can't carry can leave the screen black, a change made from a console asks you to **press Y within 15 seconds**; without it the previous setting is restored. Add `confirm=0` to skip the question in a script. A scheduled task has nobody to ask and applies the value directly — confirm it once by hand before scheduling it.
+
+**Several displays, each with its own settings, in one command.** `display=` opens a group and the display keys after it belong to that display:
+```bash
+RadTune.exe -set display=0 colortemp=5500 display=1 colortemp=6500 brightness=5
+
+# A display can also be named (as -displays prints it) - a name survives re-plugging, an index may not
+RadTune.exe -set display=34M2C3500L colortemp=6500 display="My Other Monitor" brightness=5
+
+# Together with GPU tuning - which is what makes one scheduled task restore everything
+RadTune.exe -schedule logon -set volt=-50 fancurve=30:15,50:32,62:49,74:66,83:100 display=0 colortemp=5500 display=1 colortemp=6500
+
+# Display groups are also accepted after a profile
+RadTune.exe -load "C:\profile.xml" display=0 colortemp=5500
+```
+A display that is not connected when the command runs is reported and skipped; the GPU tuning and the other displays are still applied (exit code 1). Identical monitors share a name and all get the values — use indexes to tell them apart.
 
 ### 2b. Live Telemetry
 Reads the *real* current values (the manual tuning above only exposes the
@@ -187,8 +202,10 @@ Prefer not to type commands? `RadTuneGUI.exe` is a small native frontend for the
 
 - Keep `RadTuneGUI.exe` **next to** `RadTune.exe` and `RadTuneTask.exe` (all three land in `build/Release/` and in the release zip); the GUI looks for the CLI in its own folder.
 - It requests administrator rights on launch, so the tuning it triggers has the privileges ADLX needs.
-- Three tabs: **Tuning** (clocks, voltage, VRAM, power), **Fan** (Zero RPM and the fan curve — plus min/target speed and acoustic limit on cards that have them) and **Live**.
-- **Apply now** and **Create schedule** sit under both Tuning and Fan and always cover **both** pages, so a scheduled task restores your fan curve too. **Show status** / **Remove schedule** manage the task.
+- Five tabs: **Tuning** (clocks, voltage, VRAM, power), **Fan** (Zero RPM and the fan curve — plus min/target speed and acoustic limit on cards that have them), **Display** (per-monitor color sliders, color depth and pixel format), **Schedule** and **Live**.
+- **Apply now** sits under both Tuning and Fan and always covers **both** pages.
+- The **Display** tab has its own **Apply to display**, which sends only what you changed. After a color depth or pixel format change it asks whether to keep it and goes back to the previous setting if you don't answer within 15 seconds.
+- The **Schedule** tab is the one place for the logon/startup/daily task. Tick what it should re-apply: **GPU tuning and fan** (the values on those two tabs) and any **display** — each ticked display gets back what it is set to when you press **Create schedule**, so different monitors keep different settings. There is one task; creating it again replaces it. **Show status** / **Remove schedule** manage it.
 - It **reads the card at startup** — the form shows the GPU's real values without pressing anything. **Read from GPU** re-reads on demand.
 - Fields your card doesn't support are **disabled** (e.g. Core min on RX 9000). The **GPU dropdown** lists your actual cards; the **VRAM mem timing** dropdown lists only the presets *your* card supports.
 - The fan curve is five points (temperature °C → fan speed %). Fill all ten boxes to change it, or clear them all to leave it as it is.
@@ -203,6 +220,7 @@ banner when the output is not a terminal):
 ```bash
 RadTune.exe -gpus                          # gpu0=AMD Radeon RX 9070 XT
 RadTune.exe -get [gpu=N]                   # current tuning (core=, volt=, memtimingsupported=, ...)
+RadTune.exe -getdisplay [display=N|all]    # display0=NAME list, then display=N and its values, ranges and supported signal modes
 RadTune.exe -monitor [gpu=N]               # one telemetry sample
 RadTune.exe -monitor [gpu=N] watch=1000    # stream a sample every second
 ```

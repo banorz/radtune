@@ -1,7 +1,7 @@
 // RadTune GUI - a thin native Win32 frontend over the RadTune CLI.
 //
 // It never talks to ADLX itself: it only builds command lines (-set / -load /
-// -get / -schedule), runs RadTune.exe (found next to this exe), and shows its
+// -get / -getdisplay / -schedule), runs RadTune.exe (found next to this exe), and shows its
 // output. The app requests elevation via its manifest, so the child RadTune.exe
 // inherits admin rights (required for tuning and for scheduling).
 
@@ -14,6 +14,7 @@
 #include <commdlg.h>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <cstdlib>
 #include <utility>
 #include <initializer_list>
@@ -43,7 +44,11 @@ enum : int {
     IDC_TRIGGER, IDC_TIME, IDC_SCHEDULE, IDC_STATUS, IDC_REMOVE, IDC_OUTPUT,
     IDC_TABS, IDC_REFRESH, IDC_LIVE,
     IDC_FANMIN, IDC_FANTARGET, IDC_ACOUSTIC,
-    IDC_CURVE   // fan curve edits: IDC_CURVE + i (temperature), IDC_CURVE + 5 + i (speed)
+    IDC_DISPLAY, IDC_DISP_READ, IDC_DISP_APPLY, IDC_DISP_DEPTH, IDC_DISP_FORMAT,
+    IDC_KEEP, IDC_REVERT, IDC_SCHED_GPU,
+    IDC_DISP_BAR,                    // display sliders: IDC_DISP_BAR + i
+    IDC_SCHED_DISP = IDC_DISP_BAR + 8,   // Schedule tab display boxes: IDC_SCHED_DISP + i
+    IDC_CURVE = IDC_SCHED_DISP + 8   // fan curve edits: IDC_CURVE + i (temperature), IDC_CURVE + 5 + i (speed)
 };
 
 constexpr int CURVE_POINTS = 5;   // ADLX manual fan curve: 5 (temperature, speed) points
@@ -56,9 +61,10 @@ HWND g_source, g_gpu, g_core, g_coremin, g_volt, g_vram, g_memtiming, g_power, g
 // windows (the first attempt) repaint over each other, so the Live page showed
 // through the tuning form - containers avoid the problem entirely.
 HWND g_main = nullptr;   // main window; owner of the result dialogs
-// Pages: Tuning and Fan hold settings; the action bar below them (Apply,
-// Automation, status) is shared, so Apply and a schedule always cover BOTH -
-// a fan curve that isn't in the logon task wouldn't survive a reboot.
+// Pages: Tuning and Fan hold settings and share the bar below them ("Apply
+// now" + status), so Apply always covers BOTH. Scheduling lives on its own
+// Schedule page: there is ONE task, and that page lists everything it
+// re-applies - tuning + fan, and each display.
 HWND g_tabs, g_pageTuning, g_pageFan, g_actions, g_pageLive, g_live;
 HWND g_fanmin, g_fantarget, g_acoustic, g_curveT[CURVE_POINTS], g_curveS[CURVE_POINTS];
 // Core max and voltage are offsets on RDNA4 but absolute values on RDNA2/3, so
@@ -70,6 +76,53 @@ HWND g_coreLabel, g_voltLabel;
 // core min, and RDNA4 exposes only the fan curve - issue #10).
 bool g_hasCoreMin = true, g_hasFanMin = true, g_hasFanTarget = true,
      g_hasAcoustic = true, g_hasCurve = true;
+
+// ---- Display tab. Color settings belong to a DISPLAY, not to a GPU, so the tab
+// has its own selector and its own Apply; it is not part of the shared action
+// bar. Everything shown comes from "RadTune -getdisplay": ranges, steps and the
+// color depths / pixel formats the driver lists for that display.
+constexpr int DISP_CTLS = 5;
+struct DispCtl {
+    const char* key;          // -set key, also the -getdisplay key
+    const wchar_t* label;
+    const wchar_t* unit;
+    HWND bar = nullptr, val = nullptr;
+    int min = 0, max = 0, step = 1;
+    int cur = 0;              // value last read from the display
+    bool ok = false;          // supported and loaded
+};
+DispCtl g_disp[DISP_CTLS] = {
+    { "colortemp",  L"Color temperature", L" K" },
+    { "brightness", L"Brightness",        L""   },
+    { "contrast",   L"Contrast",          L""   },
+    { "saturation", L"Saturation",        L""   },
+    { "hue",        L"Hue",               L""   },
+};
+HWND g_pageDisplay, g_display, g_dispDepth, g_dispFormat, g_dispStatus;
+// Combo index -> RadTune token, and the value last read from the display.
+std::vector<std::wstring> g_depthTokens, g_formatTokens;
+std::wstring g_depthCur, g_formatCur;
+bool g_dispLoaded = false;    // the controls show the selected display's real values
+bool g_dispPending = false;   // a read was asked for while another command was running
+// Set by Apply when it sends a color depth / pixel format: the read that follows
+// compares against these to decide whether the signal really changed.
+bool g_dispVerify = false;
+std::wstring g_prevDepth, g_prevFormat, g_dispSentIndex;
+std::string g_dispDeferred;   // failed Apply output, shown once the signal is settled
+DWORD g_dispDeferredCode = 0;
+// ---- Schedule tab: what the scheduled task re-applies.
+// Displays are remembered by NAME: an index changes when a monitor is
+// unplugged, a name doesn't. Kept in the registry.
+constexpr int SCHED_ROWS = 6;
+HWND g_pageAuto, g_schedGpuBox, g_schedDispBox[SCHED_ROWS], g_autoStatus;
+std::vector<std::wstring> g_schedRows;   // display name shown on each visible row
+bool g_schedGpu = true;                  // include the Tuning + Fan values
+std::vector<std::wstring> g_dispNames;   // connected displays, as last read
+bool g_dispNamesKnown = false;
+std::vector<std::wstring> g_dispSched;   // ticked displays
+// Create schedule first asks the CLI what every display holds right now; the
+// command waits here until that answer arrives (OnRunResult).
+std::wstring g_schedPending;
 
 // memtiming combo index -> RadTune token. Index 0 is always "Leave unchanged"
 // (empty token). The rest is filled from the card's OWN supported list, which
@@ -190,6 +243,10 @@ void SaveSettings() {
     e(g_volt, L"volt"); e(g_vram, L"vram"); c(g_memtiming, L"memtiming"); e(g_power, L"power");
     c(g_zerorpm, L"zerorpm");
     e(g_profile, L"profile"); c(g_trigger, L"trigger"); e(g_time, L"time");
+    std::wstring sched;
+    for (const std::wstring& n : g_dispSched) sched += (sched.empty() ? L"" : L"|") + n;
+    RegWrite(L"dispsched", sched);
+    RegWrite(L"schedgpu", g_schedGpu ? L"1" : L"0");
 }
 
 void LoadSettings() {
@@ -199,6 +256,17 @@ void LoadSettings() {
     e(g_volt, L"volt"); e(g_vram, L"vram"); c(g_memtiming, L"memtiming"); e(g_power, L"power");
     c(g_zerorpm, L"zerorpm");
     e(g_profile, L"profile"); c(g_trigger, L"trigger"); e(g_time, L"time");
+    g_dispSched.clear();
+    const std::wstring sched = RegRead(L"dispsched");
+    for (size_t p = 0; !sched.empty() && p <= sched.size();) {
+        const size_t bar = sched.find(L'|', p);
+        const std::wstring n = sched.substr(p, bar == std::wstring::npos ? std::wstring::npos : bar - p);
+        if (!n.empty()) g_dispSched.push_back(n);
+        if (bar == std::wstring::npos) break;
+        p = bar + 1;
+    }
+    g_schedGpu = RegRead(L"schedgpu") != L"0";
+    SendMessageW(g_schedGpuBox, BM_SETCHECK, g_schedGpu ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -343,7 +411,11 @@ std::string RunAndCapture(const std::wstring& cmdLine, DWORD* exitCode = nullptr
 // One-line progress/state text under the form. Operation results are reported
 // in a dialog instead: a modal box cannot be missed the way a side panel can,
 // and the CLI's exit code tells us whether it should be an error or a success.
-void SetStatus(const std::wstring& s) { SetWindowTextW(g_status, s.c_str()); }
+void SetStatus(const std::wstring& s) {
+    // Every page that can start a command shows the same line.
+    for (HWND h : { g_status, g_dispStatus, g_autoStatus })
+        if (h) SetWindowTextW(h, s.c_str());
+}
 
 void ShowResultDialog(const std::string& acp, DWORD exitCode) {
     std::wstring body = Trim(AcpToWide(CleanOutput(acp)));
@@ -356,7 +428,8 @@ void ShowResultDialog(const std::string& acp, DWORD exitCode) {
 // RadTune.exe (ADLX init) can take ~1s; running it on the UI thread froze the
 // window. Run it on a worker thread and post the captured output back so the UI
 // stays responsive.
-enum { RUN_SHOW = 1, RUN_READ = 2, RUN_GPUS = 3 };
+enum { RUN_SHOW = 1, RUN_READ = 2, RUN_GPUS = 3, RUN_DISP_READ = 4, RUN_DISP_APPLY = 5, RUN_DISP_REVERT = 6,
+       RUN_SCHED_DISP = 7 };
 constexpr UINT WM_APP_RESULT = WM_APP + 1;
 
 bool g_busy = false;
@@ -376,8 +449,11 @@ DWORD WINAPI RunWorker(LPVOID p) {
 
 void SetActionsEnabled(bool on) {
     EnableWindow(GetDlgItem(g_pageTuning, IDC_READ), on);
-    for (int id : { IDC_APPLY, IDC_SCHEDULE, IDC_STATUS, IDC_REMOVE })
-        EnableWindow(GetDlgItem(g_actions, id), on);
+    EnableWindow(GetDlgItem(g_actions, IDC_APPLY), on);
+    for (int id : { IDC_SCHEDULE, IDC_STATUS, IDC_REMOVE })
+        EnableWindow(GetDlgItem(g_pageAuto, id), on);
+    for (int id : { IDC_DISP_READ, IDC_DISP_APPLY })
+        EnableWindow(GetDlgItem(g_pageDisplay, id), on);
 }
 
 // Launches "RadTune.exe <args>" on a worker thread; the result comes back via
@@ -561,11 +637,364 @@ std::string FormatMonitor(const std::string& raw) {
     return out;
 }
 
+// --- Display tab -------------------------------------------------------------
+void DrawButton(LPDRAWITEMSTRUCT dis);   // defined below
+
+std::wstring SelectedDisplay() {
+    const int i = ComboSel(g_display);
+    return std::to_wstring(i < 0 ? 0 : i);
+}
+
+// A slider works in steps: position 0 is the range minimum, each position one
+// step up. That keeps every reachable value on the display's step (color
+// temperature moves by 100), so the CLI never has to refuse one.
+int DispValue(const DispCtl& c) {
+    return c.min + (int)SendMessageW(c.bar, TBM_GETPOS, 0, 0) * c.step;
+}
+void UpdateDispLabel(const DispCtl& c) {
+    SetWindowTextW(c.val, c.ok ? (std::to_wstring(DispValue(c)) + c.unit).c_str() : L"n/a");
+}
+
+std::wstring DepthLabel(const std::wstring& tok) { return tok + L" bpc"; }
+std::wstring FormatLabel(const std::wstring& tok) {
+    if (tok == L"rgb")         return L"RGB 4:4:4 Full";
+    if (tok == L"rgb-limited") return L"RGB 4:4:4 Limited";
+    if (tok == L"ycbcr444")    return L"YCbCr 4:4:4";
+    if (tok == L"ycbcr422")    return L"YCbCr 4:2:2";
+    if (tok == L"ycbcr420")    return L"YCbCr 4:2:0";
+    return tok;
+}
+
+// Rebuilds a signal dropdown to exactly what the driver lists for this display
+// and selects the current value. No list = not supported = disabled.
+void FillSignalCombo(HWND combo, std::vector<std::wstring>& tokens, const std::wstring& csv,
+                     const std::wstring& cur, std::wstring (*label)(const std::wstring&)) {
+    tokens.clear();
+    ComboClear(combo);
+    for (size_t p = 0; !csv.empty() && p <= csv.size();) {
+        const size_t c = csv.find(L',', p);
+        const std::wstring tok = Trim(csv.substr(p, c == std::wstring::npos ? std::wstring::npos : c - p));
+        if (!tok.empty()) { tokens.push_back(tok); ComboAdd(combo, label(tok)); }
+        if (c == std::wstring::npos) break;
+        p = c + 1;
+    }
+    int sel = -1;
+    for (size_t i = 0; i < tokens.size(); ++i)
+        if (tokens[i] == cur) sel = (int)i;
+    SetCombo(combo, sel);
+    EnableWindow(combo, sel >= 0);
+}
+
+// Rebuilds the display boxes of the Schedule tab: one per connected display
+// name, plus any ticked display that is not connected right now (so it can
+// still be seen and unticked).
+void RefreshSchedList() {
+    g_schedRows.clear();
+    std::vector<std::wstring> labels;
+    for (const std::wstring& n : g_dispNames) {
+        if (std::find(g_schedRows.begin(), g_schedRows.end(), n) != g_schedRows.end()) continue;
+        const auto same = std::count(g_dispNames.begin(), g_dispNames.end(), n);
+        g_schedRows.push_back(n);
+        labels.push_back(same > 1 ? n + L"  (x" + std::to_wstring(same) + L")" : n);
+    }
+    for (const std::wstring& n : g_dispSched) {
+        if (std::find(g_schedRows.begin(), g_schedRows.end(), n) != g_schedRows.end()) continue;
+        g_schedRows.push_back(n);
+        labels.push_back(n + L"  (not connected)");
+    }
+    if (g_schedRows.size() > SCHED_ROWS) { g_schedRows.resize(SCHED_ROWS); labels.resize(SCHED_ROWS); }
+    for (int i = 0; i < SCHED_ROWS; ++i) {
+        HWND b = g_schedDispBox[i];
+        if (i < (int)g_schedRows.size()) {
+            SetWindowTextW(b, labels[i].c_str());
+            const bool on = std::find(g_dispSched.begin(), g_dispSched.end(), g_schedRows[i]) != g_dispSched.end();
+            SendMessageW(b, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+            EnableWindow(b, TRUE);
+            ShowWindow(b, SW_SHOW);
+        } else if (i == 0) {
+            // Nothing to list: say why instead of leaving a hole.
+            SetWindowTextW(b, g_dispNamesKnown ? L"No display found." : L"Reading the displays...");
+            SendMessageW(b, BM_SETCHECK, BST_UNCHECKED, 0);
+            EnableWindow(b, FALSE);
+            ShowWindow(b, SW_SHOW);
+        } else {
+            ShowWindow(b, SW_HIDE);
+        }
+    }
+}
+
+// Fills the Display tab from "RadTune -getdisplay" output: displayN=NAME lines
+// (the dropdown), display=N (the one the values belong to), then key=value and
+// keyrange=min,max,step per slider. Returns true when values were loaded.
+bool ParseDisplayOutput(const std::string& raw) {
+    const std::string clean = CleanOutput(raw);
+    std::vector<std::wstring> names;
+    int index = -1;
+    struct Seen { bool val = false, range = false; int v = 0, mn = 0, mx = 0, st = 1; } seen[DISP_CTLS];
+    std::wstring depth, depthSup, format, formatSup;
+    size_t pos = 0;
+    while (pos < clean.size()) {
+        size_t nl = clean.find("\r\n", pos);
+        std::string line = clean.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = (nl == std::string::npos) ? clean.size() : nl + 2;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = line.substr(0, eq);
+        const std::string val = line.substr(eq + 1);
+        const std::wstring wval = Trim(AcpToWide(val));
+        if (key.size() > 7 && key.compare(0, 7, "display") == 0 &&
+            key.find_first_not_of("0123456789", 7) == std::string::npos) names.push_back(wval);
+        else if (key == "display")              index = atoi(val.c_str());
+        else if (key == "colordepth")           depth = wval;
+        else if (key == "colordepthsupported")  depthSup = wval;
+        else if (key == "pixelformat")          format = wval;
+        else if (key == "pixelformatsupported") formatSup = wval;
+        else {
+            for (int i = 0; i < DISP_CTLS; ++i) {
+                const std::string k = g_disp[i].key;
+                if (key == k) { seen[i].v = atoi(val.c_str()); seen[i].val = true; }
+                else if (key == k + "range") {
+                    const size_t c1 = val.find(','), c2 = val.find(',', c1 == std::string::npos ? 0 : c1 + 1);
+                    if (c1 == std::string::npos || c2 == std::string::npos) continue;
+                    seen[i].mn = atoi(val.substr(0, c1).c_str());
+                    seen[i].mx = atoi(val.substr(c1 + 1, c2 - c1 - 1).c_str());
+                    seen[i].st = atoi(val.substr(c2 + 1).c_str());
+                    seen[i].range = true;
+                }
+            }
+        }
+    }
+    if (names.empty()) return false;
+
+    const bool valid = index >= 0 && index < (int)names.size();
+    ComboClear(g_display);
+    for (size_t i = 0; i < names.size(); ++i)
+        ComboAdd(g_display, std::to_wstring(i) + L": " + names[i]);
+    SetCombo(g_display, valid ? index : 0);
+    g_dispNames = names;
+    g_dispNamesKnown = true;
+    RefreshSchedList();
+
+    for (int i = 0; i < DISP_CTLS; ++i) {
+        DispCtl& c = g_disp[i];
+        const Seen& s = seen[i];
+        c.ok = valid && s.val && s.range && s.st > 0 && s.mx > s.mn && s.v >= s.mn && s.v <= s.mx;
+        if (c.ok) {
+            c.min = s.mn; c.max = s.mx; c.step = s.st; c.cur = s.v;
+            const int steps = (c.max - c.min) / c.step;
+            SendMessageW(c.bar, TBM_SETRANGEMIN, FALSE, 0);
+            SendMessageW(c.bar, TBM_SETRANGEMAX, FALSE, steps);
+            SendMessageW(c.bar, TBM_SETPAGESIZE, 0, steps >= 20 ? steps / 10 : 1);
+            SendMessageW(c.bar, TBM_SETPOS, TRUE, (c.cur - c.min) / c.step);
+        }
+        EnableWindow(c.bar, c.ok);
+        UpdateDispLabel(c);
+    }
+    g_depthCur  = valid ? depth : L"";
+    g_formatCur = valid ? format : L"";
+    FillSignalCombo(g_dispDepth,  g_depthTokens,  valid ? depthSup : L"",  g_depthCur,  DepthLabel);
+    FillSignalCombo(g_dispFormat, g_formatTokens, valid ? formatSup : L"", g_formatCur, FormatLabel);
+    return valid;
+}
+
+// A display box on the Schedule tab was clicked.
+void OnToggleSchedDisplay(int row) {
+    if (row < 0 || row >= (int)g_schedRows.size()) return;
+    const std::wstring name = g_schedRows[row];
+    const bool on = SendMessageW(g_schedDispBox[row], BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const auto it = std::find(g_dispSched.begin(), g_dispSched.end(), name);
+    if (on && it == g_dispSched.end()) g_dispSched.push_back(name);
+    if (!on && it != g_dispSched.end()) g_dispSched.erase(it);
+    SaveSettings();
+}
+
+// Builds the display part of a scheduled command from "-getdisplay display=all":
+// one " display=TARGET key=value ..." group per ticked display that is connected,
+// holding what that display is set to right now. Ticked displays that are not
+// connected are listed in `missing` - there is nothing to read their values from.
+bool BuildDisplayGroups(const std::string& raw, std::wstring& groups, std::wstring& missing) {
+    const std::string clean = CleanOutput(raw);
+    std::vector<std::wstring> names;
+    std::vector<std::pair<int, std::wstring>> sections;   // display index, its " key=value" list
+    size_t pos = 0;
+    while (pos < clean.size()) {
+        size_t nl = clean.find("\r\n", pos);
+        std::string line = clean.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = (nl == std::string::npos) ? clean.size() : nl + 2;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = line.substr(0, eq);
+        const std::wstring val = Trim(AcpToWide(line.substr(eq + 1)));
+        if (key.size() > 7 && key.compare(0, 7, "display") == 0 &&
+            key.find_first_not_of("0123456789", 7) == std::string::npos) { names.push_back(val); continue; }
+        if (key == "display") { sections.emplace_back(atoi(line.substr(eq + 1).c_str()), L""); continue; }
+        if (sections.empty() || val.empty()) continue;
+        bool setting = key == "colordepth" || key == "pixelformat";
+        for (const DispCtl& c : g_disp) setting = setting || key == c.key;
+        if (setting) sections.back().second += L" " + AcpToWide(key) + L"=" + val;
+    }
+    if (names.empty()) return false;
+
+    for (const std::wstring& n : g_dispSched)
+        if (std::find(names.begin(), names.end(), n) == names.end()) missing += L"  " + n + L"\r\n";
+    for (const auto& sec : sections) {
+        if (sec.first < 0 || sec.first >= (int)names.size() || sec.second.empty()) continue;
+        const std::wstring& name = names[sec.first];
+        if (std::find(g_dispSched.begin(), g_dispSched.end(), name) == g_dispSched.end()) continue;
+        // By name when the name can't be mistaken for an index or another
+        // monitor; two identical monitors can only be told apart by index.
+        const bool byName = std::count(names.begin(), names.end(), name) == 1 && !name.empty() &&
+                            name != L"all" && name.find(L'"') == std::wstring::npos &&
+                            name.find_first_not_of(L"0123456789") != std::wstring::npos;
+        std::wstring token = L"display=" + (byName ? name : std::to_wstring(sec.first));
+        if (token.find(L' ') != std::wstring::npos) token = Quote(token);
+        groups += L" " + token + sec.second;
+    }
+    return true;
+}
+
+void OnReadDisplay() {
+    // Asked while another command runs (e.g. the startup GPU read): remember it,
+    // OnRunResult starts it as soon as the worker is free.
+    if (g_busy) { g_dispPending = true; return; }
+    g_dispPending = false;
+    StartRun(RUN_DISP_READ, L"-getdisplay display=" + SelectedDisplay());
+}
+
+// Sends only what the user changed since the last read: writing a slider back
+// unchanged is still a driver write, and there is no reason to make one.
+void OnApplyDisplay() {
+    if (g_busy) return;
+    if (!g_dispLoaded) { OnReadDisplay(); return; }
+    std::wstring tail;
+    for (const DispCtl& c : g_disp) {
+        if (!c.ok) continue;
+        const int v = DispValue(c);
+        if (v != c.cur) tail += L" " + AcpToWide(c.key) + L"=" + std::to_wstring(v);
+    }
+    bool signal = false;
+    const int d = ComboSel(g_dispDepth);
+    if (d >= 0 && d < (int)g_depthTokens.size() && g_depthTokens[d] != g_depthCur) {
+        tail += L" colordepth=" + g_depthTokens[d];
+        signal = true;
+    }
+    const int f = ComboSel(g_dispFormat);
+    if (f >= 0 && f < (int)g_formatTokens.size() && g_formatTokens[f] != g_formatCur) {
+        tail += L" pixelformat=" + g_formatTokens[f];
+        signal = true;
+    }
+    if (tail.empty()) { SetStatus(L"Nothing to apply - change a value first."); return; }
+    g_dispVerify = signal;
+    g_prevDepth = g_depthCur;
+    g_prevFormat = g_formatCur;
+    g_dispSentIndex = SelectedDisplay();
+    g_dispDeferred.clear();
+    // confirm=0: the CLI's own keep/restore prompt needs a console. Here the GUI
+    // asks instead (ConfirmKeepSignal), once it has read back what really changed.
+    StartRun(RUN_DISP_APPLY, L"-set display=" + g_dispSentIndex + tail + (signal ? L" confirm=0" : L""));
+}
+
+// Puts back the color depth / pixel format that were in effect before Apply.
+void RevertSignal() {
+    std::wstring tail;
+    if (!g_prevDepth.empty())  tail += L" colordepth=" + g_prevDepth;
+    if (!g_prevFormat.empty()) tail += L" pixelformat=" + g_prevFormat;
+    if (tail.empty()) return;
+    StartRun(RUN_DISP_REVERT, L"-set display=" + g_dispSentIndex + tail + L" confirm=0");
+    SetStatus(L"Restoring the previous display signal...");
+}
+
+void ShowDeferredDisplayError() {
+    if (g_dispDeferred.empty()) return;
+    const std::string text = std::move(g_dispDeferred);
+    g_dispDeferred.clear();
+    ShowResultDialog(text, g_dispDeferredCode);
+}
+
+// "Keep these display settings?" with a countdown, like Windows' own. A signal
+// the monitor can't show leaves the user blind, so doing nothing must revert:
+// only an explicit click on Keep returns true. Enter does nothing on purpose.
+struct ConfirmState { int left; bool done; bool keep; HWND text; };
+ConfirmState* g_confirm = nullptr;
+
+void SetConfirmText(const ConfirmState& st) {
+    const std::wstring t = L"The display signal was changed.\r\n\r\nKeep it? Otherwise the previous "
+                           L"setting comes back in " + std::to_wstring(st.left) + L" seconds.";
+    SetWindowTextW(st.text, t.c_str());
+}
+
+LRESULT CALLBACK ConfirmProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_TIMER:
+        if (g_confirm) {
+            if (--g_confirm->left <= 0) g_confirm->done = true;
+            else SetConfirmText(*g_confirm);
+        }
+        return 0;
+    case WM_COMMAND:
+        if (!g_confirm) return 0;
+        if (LOWORD(wp) == IDC_KEEP) { g_confirm->keep = true; g_confirm->done = true; }
+        else if (LOWORD(wp) == IDC_REVERT || LOWORD(wp) == IDCANCEL) g_confirm->done = true;
+        return 0;
+    case WM_DRAWITEM: {
+        auto* dis = (LPDRAWITEMSTRUCT)lp;
+        if (dis->CtlType == ODT_BUTTON) { DrawButton(dis); return TRUE; }
+        break;
+    }
+    case WM_CLOSE:
+        if (g_confirm) g_confirm->done = true;
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+bool ConfirmKeepSignal(int seconds) {
+    ConfirmState st{ seconds, false, false, nullptr };
+    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    RECT fr = { 0, 0, 420, 152 };
+    AdjustWindowRect(&fr, style, FALSE);
+    const int w = fr.right - fr.left, h = fr.bottom - fr.top;
+    RECT o; GetWindowRect(g_main, &o);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"RadTuneConfirm",
+                               L"RadTune - keep display settings?", style,
+                               o.left + ((o.right - o.left) - w) / 2, o.top + ((o.bottom - o.top) - h) / 2,
+                               w, h, g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!dlg) return false;   // can't ask -> revert
+    st.text = Mk(L"STATIC", L"", SS_LEFT, 0, 20, 18, 380, 64, dlg, -1, g_font);
+    MkButton(dlg, IDC_KEEP, L"Keep changes", 20, 100, 184, 32);
+    HWND revert = MkButton(dlg, IDC_REVERT, L"Revert", 216, 100, 184, 32);
+    SetConfirmText(st);
+    g_confirm = &st;
+
+    EnableWindow(g_main, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    SetForegroundWindow(dlg);
+    SetFocus(revert);
+    SetTimer(dlg, 1, 1000, nullptr);
+    MSG msg;
+    while (!st.done) {
+        const BOOL got = GetMessageW(&msg, nullptr, 0, 0);
+        if (got <= 0) { if (got == 0) PostQuitMessage((int)msg.wParam); break; }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    KillTimer(dlg, 1);
+    g_confirm = nullptr;
+    EnableWindow(g_main, TRUE);
+    DestroyWindow(dlg);
+    SetForegroundWindow(g_main);
+    return st.keep;
+}
+
 void OnReadGpu();   // defined below; the -gpus result chains straight into it
 
 // Runs on the UI thread when a worker finishes (WM_APP_RESULT).
 void OnRunResult(int kind, const std::string& raw, DWORD exitCode) {
     bool chainRead = false;
+    // What the Display tab does once this command is out of the way.
+    enum { AFTER_NONE, AFTER_READ_DISPLAY, AFTER_CONFIRM, AFTER_REVERT, AFTER_SCHEDULE } after = AFTER_NONE;
     // Reads are routine and their result is visible in the fields, so they only
     // interrupt with a dialog when they actually fail. Actions the user asked
     // for (apply / schedule) always report back.
@@ -582,6 +1011,51 @@ void OnRunResult(int kind, const std::string& raw, DWORD exitCode) {
             SetStatus(L"No AMD GPU found.");
             ShowResultDialog(raw, exitCode);
         }
+    } else if (kind == RUN_DISP_READ) {
+        const bool got = ParseDisplayOutput(raw);
+        const bool verify = g_dispVerify;   // this read follows a signal change
+        g_dispVerify = false;
+        g_dispLoaded = got;
+        if (!got || exitCode != 0) {
+            SetStatus(L"The display could not be read.");
+            // After a signal change, not knowing what it did is reason enough
+            // to put the old signal back - and no dialog may stand in the way.
+            if (verify) after = AFTER_REVERT;
+            else ShowResultDialog(raw, exitCode);
+        } else {
+            SetStatus(L"Values read from the display.");
+            if (verify && (g_depthCur != g_prevDepth || g_formatCur != g_prevFormat))
+                after = AFTER_CONFIRM;
+        }
+    } else if (kind == RUN_DISP_APPLY) {
+        SetStatus(exitCode == 0 ? L"Applied to the display." : L"Failed.");
+        if (exitCode != 0) {
+            // With a signal change in flight a modal error box would stop the
+            // keep/revert countdown from ever starting: show it afterwards.
+            if (g_dispVerify) { g_dispDeferred = raw; g_dispDeferredCode = exitCode; }
+            else ShowResultDialog(raw, exitCode);
+        }
+        after = AFTER_READ_DISPLAY;   // show what the driver really holds now
+    } else if (kind == RUN_SCHED_DISP) {
+        // The displays answered: finish the schedule that was waiting for them.
+        std::wstring groups, missing;
+        if (exitCode != 0 || !BuildDisplayGroups(raw, groups, missing)) {
+            SetStatus(L"Failed.");
+            ShowResultDialog(raw, exitCode != 0 ? exitCode : 1);
+        } else if (groups.empty() && !g_schedGpu) {
+            SetStatus(L"");
+            MessageBoxW(g_main, L"Nothing to schedule: none of the ticked displays is connected.",
+                        L"RadTune", MB_OK | MB_ICONWARNING);
+        } else {
+            if (!missing.empty())
+                MessageBoxW(g_main, (L"Not connected right now, so left out of the schedule:\r\n\r\n" + missing).c_str(),
+                            L"RadTune", MB_OK | MB_ICONWARNING);
+            g_schedPending += groups;
+            after = AFTER_SCHEDULE;
+        }
+    } else if (kind == RUN_DISP_REVERT) {
+        if (exitCode != 0) ShowResultDialog(raw, exitCode);
+        after = AFTER_READ_DISPLAY;
     } else {
         SetStatus(exitCode == 0 ? L"Done." : L"Failed.");
         ShowResultDialog(raw, exitCode);
@@ -590,6 +1064,15 @@ void OnRunResult(int kind, const std::string& raw, DWORD exitCode) {
     g_busy = false;
     SetActionsEnabled(true);
     if (chainRead) OnReadGpu();
+    else if (after == AFTER_READ_DISPLAY) OnReadDisplay();
+    else if (after == AFTER_REVERT) RevertSignal();
+    else if (after == AFTER_SCHEDULE) StartRun(RUN_SHOW, g_schedPending);
+    else if (after == AFTER_CONFIRM && !ConfirmKeepSignal(15)) RevertSignal();
+    else {
+        if (after == AFTER_CONFIRM) SetStatus(L"Display signal kept.");
+        if (kind == RUN_DISP_READ) ShowDeferredDisplayError();
+        if (!g_busy && g_dispPending) OnReadDisplay();
+    }
 }
 
 void OnApply() {
@@ -599,10 +1082,26 @@ void OnApply() {
     StartRun(RUN_SHOW, payload);
 }
 
+// One task holds everything ticked on the Schedule tab: the Tuning + Fan
+// values as one -set / -load, followed by a display= group per ticked display.
 void OnSchedule() {
-    std::wstring err;
-    const std::wstring payload = BuildPayload(err);
-    if (payload.empty()) { MessageBoxW(g_main, err.c_str(), L"RadTune", MB_OK | MB_ICONWARNING); return; }
+    if (g_busy) return;
+    const bool withDisplays = !g_dispSched.empty();
+    if (!g_schedGpu && !withDisplays) {
+        MessageBoxW(g_main, L"Nothing to schedule: tick \"GPU tuning and fan\" or at least one display.",
+                    L"RadTune", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    std::wstring payload = L"-set";   // displays only
+    if (g_schedGpu) {
+        std::wstring err;
+        payload = BuildPayload(err);
+        if (payload.empty()) {
+            if (withDisplays) err += L"\r\n\r\nTo schedule the displays alone, untick \"GPU tuning and fan\".";
+            MessageBoxW(g_main, err.c_str(), L"RadTune", MB_OK | MB_ICONWARNING);
+            return;
+        }
+    }
     std::wstring trigger = Trim(GetText(g_trigger));  // logon | startup | daily
     if (trigger == L"daily") {
         const std::wstring t = Trim(GetText(g_time));
@@ -612,7 +1111,12 @@ void OnSchedule() {
         }
         trigger += L"=" + t;
     }
-    StartRun(RUN_SHOW, L"-schedule " + trigger + L" " + payload);
+    const std::wstring cmd = L"-schedule " + trigger + L" " + payload;
+    if (!withDisplays) { StartRun(RUN_SHOW, cmd); return; }
+    // A display's part is what it is set to right now, so ask the CLI first;
+    // OnRunResult adds the groups and creates the task.
+    g_schedPending = cmd;
+    StartRun(RUN_SCHED_DISP, L"-getdisplay display=all");
 }
 
 void OnReadGpu() {
@@ -713,15 +1217,17 @@ void BuildUi(HWND w) {
     RECT rc; GetClientRect(w, &rc);
     const int GW = rc.right - 2 * M;   // group width
 
-    // ---- Tab strip: Tuning | Fan | Live ----
+    // ---- Tab strip: Tuning | Fan | Display | Schedule | Live ----
     g_tabs = Mk(L"SysTabControl32", L"", 0, 0, M, HEADER + 4, GW, TABH - 2, w, IDC_TABS, g_font);
     TCITEMW ti{}; ti.mask = TCIF_TEXT;
     ti.pszText = (LPWSTR)L"Tuning"; SendMessageW(g_tabs, TCM_INSERTITEMW, 0, (LPARAM)&ti);
     ti.pszText = (LPWSTR)L"Fan";    SendMessageW(g_tabs, TCM_INSERTITEMW, 1, (LPARAM)&ti);
-    ti.pszText = (LPWSTR)L"Live";   SendMessageW(g_tabs, TCM_INSERTITEMW, 2, (LPARAM)&ti);
+    ti.pszText = (LPWSTR)L"Display"; SendMessageW(g_tabs, TCM_INSERTITEMW, 2, (LPARAM)&ti);
+    ti.pszText = (LPWSTR)L"Schedule"; SendMessageW(g_tabs, TCM_INSERTITEMW, 3, (LPARAM)&ti);
+    ti.pszText = (LPWSTR)L"Live";   SendMessageW(g_tabs, TCM_INSERTITEMW, 4, (LPARAM)&ti);
 
     // ---- Containers. Tuning/Fan share the settings rect and sit above the
-    // shared action bar; Live spans both, since it has no settings to apply. ----
+    // shared Apply bar; Display, Schedule and Live span both. ----
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     auto page = [&](int top, int height, bool visible) {
         return CreateWindowExW(0, L"RadTunePage", L"", WS_CHILD | WS_CLIPSIBLINGS | (visible ? WS_VISIBLE : 0),
@@ -731,6 +1237,8 @@ void BuildUi(HWND w) {
     g_pageFan    = page(CONTENT_TOP, SETTINGS_H, false);
     g_actions    = page(CONTENT_TOP + SETTINGS_H, ACTIONS_H, true);
     g_pageLive   = page(CONTENT_TOP, SETTINGS_H + ACTIONS_H, false);
+    g_pageDisplay = page(CONTENT_TOP, SETTINGS_H + ACTIONS_H, false);   // own Apply
+    g_pageAuto    = page(CONTENT_TOP, SETTINGS_H + ACTIONS_H, false);
 
     // Everything below is positioned relative to its container, not the window.
     HWND p = g_pageTuning;
@@ -795,24 +1303,88 @@ void BuildUi(HWND w) {
                   L"Clear all ten boxes to leave the curve as it is.",
        SS_LEFT, 0, LBLX, y, GW - 32, 32, f, -1, g_font);
 
-    // ---- Shared action bar: applies / schedules Tuning AND Fan together ----
+    // ---- Shared bar under Tuning and Fan: Apply covers BOTH pages ----
     HWND a = g_actions;
     MkButton(a, IDC_APPLY, L"Apply now", M, 0, 200, 32);
-    const int ay = 44;
-    MkGroup(a, L" Automation (Task Scheduler) ", M, ay, GW, 104);
-    int ty = ay + 26;
-    MkLabel(a, L"Trigger", LBLX, ty + 4, 55);
-    g_trigger = MkCombo(a, IDC_TRIGGER, 92, ty, 110, { L"logon", L"startup", L"daily" });
-    MkLabel(a, L"Time (daily)", 224, ty + 4, 80);
-    g_time = MkEdit(a, IDC_TIME, 312, ty, 70);
+    // Status line (results are reported in a dialog, not a panel).
+    g_status = Mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, M + 216, 7, GW - 216, 20, a, IDC_OUTPUT, g_font);
+    Mk(L"STATIC", L"Applies the Tuning and Fan values together. They are lost at reboot: "
+                  L"to re-apply them at logon, see the Schedule tab.",
+       SS_LEFT, 0, M, 44, GW, 36, a, -1, g_font);
+
+    // ---- Schedule page: the ONE scheduled task and everything it re-applies ----
+    HWND au = g_pageAuto;
+    MkGroup(au, L" What the schedule re-applies ", M, gy, GW, 258);
+    y = gy + 26;
+    g_schedGpuBox = Mk(L"BUTTON", L"GPU tuning and fan  (the values on the Tuning and Fan tabs)",
+                       WS_TABSTOP | BS_AUTOCHECKBOX, 0, LBLX, y, GW - 32, 22, au, IDC_SCHED_GPU, g_font);
+    y += 34;
+    Mk(L"STATIC", L"Displays - a ticked one gets back what it is set to when you press Create schedule:",
+       SS_LEFT, 0, LBLX, y, GW - 32, 20, au, -1, g_font);
+    y += 26;
+    for (int i = 0; i < SCHED_ROWS; ++i) {
+        g_schedDispBox[i] = Mk(L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX, 0,
+                               LBLX + 16, y, GW - 64, 22, au, IDC_SCHED_DISP + i, g_font);
+        y += 26;
+    }
+
+    const int wy = gy + 258 + 10;
+    MkGroup(au, L" When (Task Scheduler) ", M, wy, GW, 104);
+    int ty = wy + 26;
+    MkLabel(au, L"Trigger", LBLX, ty + 4, 55);
+    g_trigger = MkCombo(au, IDC_TRIGGER, 92, ty, 110, { L"logon", L"startup", L"daily" });
+    MkLabel(au, L"Time (daily)", 224, ty + 4, 80);
+    g_time = MkEdit(au, IDC_TIME, 312, ty, 70);
     SetWindowTextW(g_time, L"09:00");
     ty += 36;
-    MkButton(a, IDC_SCHEDULE, L"Create schedule", LBLX,       ty, 170, 28);
-    MkButton(a, IDC_STATUS,   L"Show status",     LBLX + 182, ty, 140, 28);
-    MkButton(a, IDC_REMOVE,   L"Remove schedule", LBLX + 330, ty, 170, 28);
+    MkButton(au, IDC_SCHEDULE, L"Create schedule", LBLX,       ty, 170, 28);
+    MkButton(au, IDC_STATUS,   L"Show status",     LBLX + 182, ty, 140, 28);
+    MkButton(au, IDC_REMOVE,   L"Remove schedule", LBLX + 330, ty, 170, 28);
+    g_autoStatus = Mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, M, wy + 104 + 12, GW, 20, au, -1, g_font);
+    Mk(L"STATIC", L"There is one RadTune task. Creating the schedule again replaces it with what is "
+                  L"ticked here. A display that is not connected when the task runs is skipped.",
+       SS_LEFT, 0, M, wy + 104 + 40, GW, 36, au, -1, g_font);
 
-    // Status line (results are reported in a dialog, not a panel).
-    g_status = Mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, M, ay + 104 + 12, GW, 20, a, IDC_OUTPUT, g_font);
+    // ---- Display page. Empty and disabled until -getdisplay answers (first
+    // time the tab is opened): ranges and supported values are per display. ----
+    HWND d = g_pageDisplay;
+    MkGroup(d, L" Display color ", M, gy, GW, 252);
+    y = gy + 24;
+    MkLabel(d, L"Display", LBLX, y + 4, FLDX - LBLX - 8);
+    g_display = MkCombo(d, IDC_DISPLAY, FLDX, y, 230, { });
+    MkButton(d, IDC_DISP_READ, L"Read display", FLDX + 238, y - 1, 120, 26);
+    y += 36;
+    for (int i = 0; i < DISP_CTLS; ++i) {
+        DispCtl& c = g_disp[i];
+        MkLabel(d, c.label, LBLX, y + 4, FLDX - LBLX - 8);
+        c.bar = Mk(TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_HORZ | TBS_NOTICKS, 0,
+                   FLDX - 8, y - 2, 270, 28, d, IDC_DISP_BAR + i, g_font);
+        c.val = MkLabel(d, L"", FLDX + 270, y + 4, 90);
+        EnableWindow(c.bar, FALSE);
+        y += 34;
+    }
+
+    const int sy = gy + 252 + 10;
+    MkGroup(d, L" Signal ", M, sy, GW, 150);
+    y = sy + 24;
+    MkLabel(d, L"Color depth", LBLX, y + 4, FLDX - LBLX - 8);
+    g_dispDepth = MkCombo(d, IDC_DISP_DEPTH, FLDX, y, 150, { });
+    y += 32;
+    MkLabel(d, L"Pixel format", LBLX, y + 4, FLDX - LBLX - 8);
+    g_dispFormat = MkCombo(d, IDC_DISP_FORMAT, FLDX, y, 200, { });
+    y += 34;
+    EnableWindow(g_dispDepth, FALSE);
+    EnableWindow(g_dispFormat, FALSE);
+    Mk(L"STATIC", L"A signal the cable or monitor cannot carry can blank the screen. After a change "
+                  L"you are asked to keep it; with no answer the previous setting returns in 15 seconds.",
+       SS_LEFT, 0, LBLX, y, GW - 32, 36, d, -1, g_font);
+
+    const int by = sy + 150 + 12;
+    MkButton(d, IDC_DISP_APPLY, L"Apply to display", M, by, 200, 32);
+    g_dispStatus = Mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, M + 216, by + 7, GW - 216, 20, d, -1, g_font);
+    Mk(L"STATIC", L"Applied straight away, to the selected display only. To get these settings back "
+                  L"at logon, tick this display on the Schedule tab.",
+       SS_LEFT, 0, M, by + 44, GW, 36, d, -1, g_font);
 
     // ---- Live page: streams while the tab is open, no button ----
     const int liveH = SETTINGS_H + ACTIONS_H;
@@ -823,6 +1395,7 @@ void BuildUi(HWND w) {
 
     LoadSettings();
     UpdateSourceState();
+    RefreshSchedList();
 }
 
 void PaintHeader(HWND w, HDC hdc) {
@@ -853,7 +1426,7 @@ void PaintHeader(HWND w, HDC hdc) {
 void DrawButton(LPDRAWITEMSTRUCT dis) {
     const bool pressed  = (dis->itemState & ODS_SELECTED) != 0;
     const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
-    const bool primary  = (int)dis->CtlID == IDC_APPLY;
+    const bool primary  = (int)dis->CtlID == IDC_APPLY || (int)dis->CtlID == IDC_DISP_APPLY;
     RECT r = dis->rcItem;
 
     COLORREF bg, fg, bd;
@@ -900,6 +1473,7 @@ LRESULT CALLBACK PageProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_COMMAND:
     case WM_DRAWITEM:
+    case WM_HSCROLL:    // the Display tab's sliders
         return SendMessageW(GetParent(h), msg, wp, lp);
     }
     return DefWindowProcW(h, msg, wp, lp);
@@ -945,19 +1519,44 @@ LRESULT CALLBACK WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NOTIFY: {
         auto* nm = (LPNMHDR)lp;
         if (nm->idFrom == IDC_TABS && nm->code == TCN_SELCHANGE) {
-            const int sel = (int)SendMessageW(g_tabs, TCM_GETCURSEL, 0, 0);   // 0 Tuning, 1 Fan, 2 Live
-            ShowWindow(g_pageTuning, sel == 0 ? SW_SHOW : SW_HIDE);
-            ShowWindow(g_pageFan,    sel == 1 ? SW_SHOW : SW_HIDE);
-            ShowWindow(g_actions,    sel != 2 ? SW_SHOW : SW_HIDE);
-            ShowWindow(g_pageLive,   sel == 2 ? SW_SHOW : SW_HIDE);
+            // 0 Tuning, 1 Fan, 2 Display, 3 Schedule, 4 Live
+            const int sel = (int)SendMessageW(g_tabs, TCM_GETCURSEL, 0, 0);
+            ShowWindow(g_pageTuning,  sel == 0 ? SW_SHOW : SW_HIDE);
+            ShowWindow(g_pageFan,     sel == 1 ? SW_SHOW : SW_HIDE);
+            ShowWindow(g_actions,     sel <= 1 ? SW_SHOW : SW_HIDE);
+            ShowWindow(g_pageDisplay, sel == 2 ? SW_SHOW : SW_HIDE);
+            ShowWindow(g_pageAuto,    sel == 3 ? SW_SHOW : SW_HIDE);
+            ShowWindow(g_pageLive,    sel == 4 ? SW_SHOW : SW_HIDE);
             // Only stream while the Live tab is actually on screen.
-            if (sel == 2) StartLive(); else StopLive();
+            if (sel == 4) StartLive(); else StopLive();
+            // First visit: load the displays. Later visits keep what is shown,
+            // including sliders moved but not applied yet. The Schedule tab
+            // needs the same read for its list of displays.
+            if ((sel == 2 && !g_dispLoaded) || (sel == 3 && !g_dispNamesKnown)) OnReadDisplay();
             return 0;
         }
         break;
     }
+    case WM_HSCROLL:
+        for (const DispCtl& c : g_disp)
+            if ((HWND)lp == c.bar) { UpdateDispLabel(c); break; }
+        return 0;
     case WM_COMMAND:
+        if (LOWORD(wp) >= IDC_SCHED_DISP && LOWORD(wp) < IDC_SCHED_DISP + SCHED_ROWS) {
+            OnToggleSchedDisplay(LOWORD(wp) - IDC_SCHED_DISP);
+            return 0;
+        }
         switch (LOWORD(wp)) {
+        case IDC_DISPLAY:
+            // Another display: its ranges and supported values differ, re-read.
+            if (HIWORD(wp) == CBN_SELCHANGE) { g_dispLoaded = false; OnReadDisplay(); }
+            return 0;
+        case IDC_DISP_READ:  OnReadDisplay();  return 0;
+        case IDC_DISP_APPLY: OnApplyDisplay(); return 0;
+        case IDC_SCHED_GPU:
+            g_schedGpu = SendMessageW(g_schedGpuBox, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            SaveSettings();
+            return 0;
         case IDC_SOURCE: if (HIWORD(wp) == CBN_SELCHANGE) UpdateSourceState(); return 0;
         case IDC_GPU:
             // Switching card: re-read its tuning, and re-point a running stream.
@@ -986,7 +1585,7 @@ LRESULT CALLBACK WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmd) {
-    const INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_STANDARD_CLASSES | ICC_TAB_CLASSES };
+    const INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_STANDARD_CLASSES | ICC_TAB_CLASSES | ICC_BAR_CLASSES };
     InitCommonControlsEx(&icc);
 
     WNDCLASSEXW wc{};
@@ -1009,6 +1608,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmd) {
     pc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     pc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     RegisterClassExW(&pc);
+
+    // The "keep display settings?" countdown window.
+    WNDCLASSEXW cc = pc;
+    cc.lpfnWndProc = ConfirmProc;
+    cc.lpszClassName = L"RadTuneConfirm";
+    RegisterClassExW(&cc);
 
     // Size the frame from the client area the layout needs, not the other way
     // round: guessing the frame height is how the form used to overflow/gap.
