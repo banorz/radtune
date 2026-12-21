@@ -1047,7 +1047,16 @@ ApplyResult ApplyDisplayColor(IADLXDisplayServicesPtr services, IADLXDisplayPtr 
                 *v = now;
                 return x;
             });
-            if (ADLX_SUCCEEDED(res)) undos.back().countedApplied = r.applied > appliedBefore;
+            if (ADLX_SUCCEEDED(res)) {
+                // The driver can accept a depth and leave the signal as it was
+                // (seen on RDNA4: 10 bpc listed, 8 bpc kept). Nothing changed
+                // then, so there is nothing to confirm or restore.
+                ADLX_COLOR_DEPTH now = BPC_UNKNOWN;
+                if (ADLX_SUCCEEDED(depth->GetValue(&now)) && now == before)
+                    undos.pop_back();
+                else
+                    undos.back().countedApplied = r.applied > appliedBefore;
+            }
         }
     }
 
@@ -1081,7 +1090,13 @@ ApplyResult ApplyDisplayColor(IADLXDisplayServicesPtr services, IADLXDisplayPtr 
                 *v = now;
                 return x;
             });
-            if (ADLX_SUCCEEDED(res)) undos.back().countedApplied = r.applied > appliedBefore;
+            if (ADLX_SUCCEEDED(res)) {
+                ADLX_PIXEL_FORMAT now = FORMAT_UNKNOWN;
+                if (ADLX_SUCCEEDED(format->GetValue(&now)) && now == before)
+                    undos.pop_back();   // accepted but not applied: nothing to restore
+                else
+                    undos.back().countedApplied = r.applied > appliedBefore;
+            }
         }
     }
 
