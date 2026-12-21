@@ -13,6 +13,11 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   required. Values are checked against the display's range and step and read
   back after writing, like every other setting. Display keys can be combined
   with GPU tuning in one `-set`, so `-schedule` restores them too.
+- **Color depth and pixel format** (#1): `-set display=N colordepth=6|8|10|12|14|16`
+  and `pixelformat=rgb|rgb-limited|ycbcr444|ycbcr422|ycbcr420`. Only values the
+  driver lists for that display are written. Run from a console, a change asks
+  for **Y within 15 seconds** and restores the previous setting otherwise, in
+  case the screen went black; `confirm=0` skips the question.
 
 ## [1.5.0] - 2026-12-21
 

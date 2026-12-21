@@ -17,6 +17,11 @@
 #include <functional>
 #include <io.h>
 #include <cstdio>
+#include <conio.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 // Single source of truth is CMakeLists (project VERSION -> compile definition).
 // The fallback keeps non-CMake builds compiling.
@@ -787,12 +792,107 @@ ApplyResult LoadProfileOnGpu(IADLXGPUPtr gpu, IADLXGPUTuningServicesPtr tuningSe
 // --- Display color -----------------------------------------------------------
 // Per-DISPLAY settings (ADLX IADLXDisplayCustomColor), not per-GPU: Adrenalin's
 // "Custom Color" sliders. Requested in issue #1. Color depth and pixel format
-// are deliberately not here - a value the cable/monitor can't carry may blank
-// the screen, so they need their own safeguards.
+// (colordepth= / pixelformat=) change the video SIGNAL instead: a value the cable
+// or monitor can't carry may blank the screen, so they are limited to what the
+// driver lists for that display and are confirmed with an auto-restore (below).
 struct ColorRequest {
     std::optional<int> temperature, brightness, contrast, saturation, hue;
-    bool Any() const { return temperature || brightness || contrast || saturation || hue; }
+    std::optional<int> colorDepth;    // ADLX_COLOR_DEPTH
+    std::optional<int> pixelFormat;   // ADLX_PIXEL_FORMAT
+    bool Any() const {
+        return temperature || brightness || contrast || saturation || hue || colorDepth || pixelFormat;
+    }
 };
+
+// colordepth= takes the bits per color: 6, 8, 10, 12, 14, 16.
+const ADLX_COLOR_DEPTH kColorDepths[] = { BPC_6, BPC_8, BPC_10, BPC_12, BPC_14, BPC_16 };
+const char* ColorDepthName(ADLX_COLOR_DEPTH d) {
+    switch (d) {
+        case BPC_6:  return "6";
+        case BPC_8:  return "8";
+        case BPC_10: return "10";
+        case BPC_12: return "12";
+        case BPC_14: return "14";
+        case BPC_16: return "16";
+        default:     return "unknown";
+    }
+}
+
+// pixelformat= names, in the order Adrenalin lists them.
+const ADLX_PIXEL_FORMAT kPixelFormats[] = { RGB_444_FULL, RGB_444_LIMITED, YCBCR_444, YCBCR_422, YCBCR_420 };
+const char* PixelFormatName(ADLX_PIXEL_FORMAT f) {
+    switch (f) {
+        case RGB_444_FULL:    return "rgb";
+        case RGB_444_LIMITED: return "rgb-limited";
+        case YCBCR_444:       return "ycbcr444";
+        case YCBCR_422:       return "ycbcr422";
+        case YCBCR_420:       return "ycbcr420";
+        default:              return "unknown";
+    }
+}
+
+// Name -> enum value, or -1 when the token is not one of the names above.
+int ParseColorDepth(const std::string& v) {
+    for (ADLX_COLOR_DEPTH d : kColorDepths) if (v == ColorDepthName(d)) return d;
+    return -1;
+}
+int ParsePixelFormat(const std::string& v) {
+    for (ADLX_PIXEL_FORMAT f : kPixelFormats) if (v == PixelFormatName(f)) return f;
+    return -1;
+}
+
+// What the driver lists for one display, e.g. "6, 8, 10". This is the same list
+// Adrenalin offers in its dropdown, and the only values RadTune will write.
+std::string SupportedColorDepths(IADLXDisplayColorDepthPtr depth) {
+    std::string s;
+    for (ADLX_COLOR_DEPTH d : kColorDepths) {
+        adlx_bool ok = false;
+        if (ADLX_SUCCEEDED(depth->IsSupportedColorDepth(d, &ok)) && ok)
+            s += (s.empty() ? "" : ", ") + std::string(ColorDepthName(d));
+    }
+    return s.empty() ? "none" : s;
+}
+std::string SupportedPixelFormats(IADLXDisplayPixelFormatPtr format) {
+    std::string s;
+    for (ADLX_PIXEL_FORMAT f : kPixelFormats) {
+        adlx_bool ok = false;
+        if (ADLX_SUCCEEDED(format->IsSupportedPixelFormat(f, &ok)) && ok)
+            s += (s.empty() ? "" : ", ") + std::string(PixelFormatName(f));
+    }
+    return s.empty() ? "none" : s;
+}
+
+// How to put back a signal setting that was just changed. Holds the ADLX
+// interface, so the list must be destroyed before g_ADLX.Terminate().
+struct SignalUndo {
+    std::string what;                       // e.g. "Color depth on [1] Name -> 8 bpc"
+    std::function<ADLX_RESULT()> restore;
+    bool countedApplied = false;            // the change was reported as applied
+};
+
+// True when someone can answer a prompt: stdin is a real console. A scheduled
+// task (RadTuneTask, no window) and the GUI (pipes) are not.
+bool ConsoleIsInteractive() {
+    DWORD mode = 0;
+    return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) != 0;
+}
+
+// Windows-style "keep these display settings?": Y keeps, any other key or the
+// timeout restores. If the new signal blanked the screen the user can't read
+// this - which is exactly why doing nothing must mean "restore".
+bool ConfirmKeepSignal(int seconds) {
+    while (_kbhit()) _getch();   // drop keys typed before the change
+    std::cout << "\n\033[1;33m[?] The display signal changed. Press Y within " << seconds
+              << " s to keep it - otherwise the previous setting is restored.\033[0m" << std::endl;
+    for (int tenths = seconds * 10; tenths > 0; --tenths) {
+        if (_kbhit()) {
+            const int ch = _getch();
+            return ch == 'y' || ch == 'Y';
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return false;
+}
 
 // One row per slider. The macro wires the four ADLX calls of the SAME setting
 // together, so a getter can never be paired with another setting's setter.
@@ -832,6 +932,32 @@ std::string DisplayTitle(IADLXDisplayPtr display, adlx_uint index) {
     return "[" + std::to_string(index) + "] " + (name ? name : "Unknown display");
 }
 
+// The colordepth= / pixelformat= rows of -displays: current value and what the
+// driver lists as supported for this display.
+void ShowDisplaySignal(IADLXDisplayServicesPtr services, IADLXDisplayPtr display) {
+    auto row = [](const std::string& key, const std::string& value, const std::string& supported) {
+        std::cout << "     " << std::left << std::setw(22) << (key + "=" + value)
+                  << "supported: " << supported << std::endl;
+    };
+    IADLXDisplayColorDepthPtr depth;
+    adlx_bool ok = false;
+    ADLX_COLOR_DEPTH d = BPC_UNKNOWN;
+    if (ADLX_SUCCEEDED(services->GetColorDepth(display, &depth)) && depth &&
+        ADLX_SUCCEEDED(depth->IsSupported(&ok)) && ok && ADLX_SUCCEEDED(depth->GetValue(&d)))
+        row("colordepth", ColorDepthName(d), SupportedColorDepths(depth));
+    else
+        row("colordepth", "n/a", "none");
+
+    IADLXDisplayPixelFormatPtr format;
+    ADLX_PIXEL_FORMAT f = FORMAT_UNKNOWN;
+    ok = false;
+    if (ADLX_SUCCEEDED(services->GetPixelFormat(display, &format)) && format &&
+        ADLX_SUCCEEDED(format->IsSupported(&ok)) && ok && ADLX_SUCCEEDED(format->GetValue(&f)))
+        row("pixelformat", PixelFormatName(f), SupportedPixelFormats(format));
+    else
+        row("pixelformat", "n/a", "none");
+}
+
 // -displays: every display with its current color values and ranges. Read-only.
 // Each value is printed as key=value, i.e. exactly what -set takes.
 void ShowDisplays(IADLXDisplayServicesPtr services, IADLXDisplayListPtr displays) {
@@ -851,6 +977,7 @@ void ShowDisplays(IADLXDisplayServicesPtr services, IADLXDisplayListPtr displays
         IADLXDisplayCustomColorPtr color;
         if (ADLX_FAILED(services->GetCustomColor(display, &color)) || !color) {
             std::cout << "     Color control is not available on this display." << std::endl;
+            ShowDisplaySignal(services, display);
             continue;
         }
         for (const ColorControl& c : kColorControls) {
@@ -869,6 +996,7 @@ void ShowDisplays(IADLXDisplayServicesPtr services, IADLXDisplayListPtr displays
             if (range.step > 1) std::cout << " step " << range.step;
             std::cout << std::endl;
         }
+        ShowDisplaySignal(services, display);
     }
     std::cout << "--------------------------------------------------------" << std::endl;
     std::cout << " Set with: RadTune -set display=N colortemp=6500 brightness=0 ..." << std::endl;
@@ -877,11 +1005,87 @@ void ShowDisplays(IADLXDisplayServicesPtr services, IADLXDisplayListPtr displays
 // Applies the requested color values to one display. Same contract as
 // ApplySettings: support flag and range are checked first (an off-step value is
 // rejected too, the driver would round it silently), every write is read back.
+//
+// Color depth and pixel format are written only when the driver lists the value
+// for this display and it differs from the current one; each successful change
+// leaves an entry in `undos` so the caller can restore it.
 ApplyResult ApplyDisplayColor(IADLXDisplayServicesPtr services, IADLXDisplayPtr display,
-                              adlx_uint index, const ColorRequest& q) {
+                              adlx_uint index, const ColorRequest& q,
+                              std::vector<SignalUndo>& undos) {
     ApplyResult r;
-    std::cout << "\n\033[1;33m[*] Applying display settings to " << DisplayTitle(display, index)
+    const std::string title = DisplayTitle(display, index);
+    std::cout << "\n\033[1;33m[*] Applying display settings to " << title
               << "...\033[0m" << std::endl;
+
+    if (q.colorDepth) {
+        const ADLX_COLOR_DEPTH want = (ADLX_COLOR_DEPTH)*q.colorDepth;
+        const Fmt fmt = [](int v) { return std::string(ColorDepthName((ADLX_COLOR_DEPTH)v)) + " bpc"; };
+        IADLXDisplayColorDepthPtr depth;
+        adlx_bool ok = false, can = false;
+        ADLX_COLOR_DEPTH before = BPC_UNKNOWN;
+        if (ADLX_FAILED(services->GetColorDepth(display, &depth)) || !depth ||
+            ADLX_FAILED(depth->IsSupported(&ok)) || !ok) {
+            ReportRejected(r, "Color depth control is not supported on this display.");
+        } else if (ADLX_FAILED(depth->IsSupportedColorDepth(want, &can)) || !can) {
+            ReportRejected(r, "Color depth " + fmt(want) + " is not supported on this display "
+                              "(supported: " + SupportedColorDepths(depth) + ").");
+        } else if (ADLX_FAILED(depth->GetValue(&before))) {
+            ReportRejected(r, "The current color depth could not be read, so it could not be "
+                              "restored - left unchanged.");
+        } else if (before == want) {
+            std::cout << " -> Color depth: " << fmt(want) << " (already set)" << std::endl;
+            ++r.applied;
+        } else {
+            const ADLX_RESULT res = depth->SetValue(want);
+            if (ADLX_SUCCEEDED(res))
+                undos.push_back({ "Color depth on " + title + " -> " + fmt(before),
+                                  [depth, before]() { return depth->SetValue(before); } });
+            const int appliedBefore = r.applied;
+            ReportVerified(r, "Color depth", want, fmt, res, [&](adlx_int* v) {
+                ADLX_COLOR_DEPTH now = BPC_UNKNOWN;
+                const ADLX_RESULT x = depth->GetValue(&now);
+                *v = now;
+                return x;
+            });
+            if (ADLX_SUCCEEDED(res)) undos.back().countedApplied = r.applied > appliedBefore;
+        }
+    }
+
+    if (q.pixelFormat) {
+        const ADLX_PIXEL_FORMAT want = (ADLX_PIXEL_FORMAT)*q.pixelFormat;
+        const Fmt fmt = [](int v) { return std::string(PixelFormatName((ADLX_PIXEL_FORMAT)v)); };
+        IADLXDisplayPixelFormatPtr format;
+        adlx_bool ok = false, can = false;
+        ADLX_PIXEL_FORMAT before = FORMAT_UNKNOWN;
+        if (ADLX_FAILED(services->GetPixelFormat(display, &format)) || !format ||
+            ADLX_FAILED(format->IsSupported(&ok)) || !ok) {
+            ReportRejected(r, "Pixel format control is not supported on this display.");
+        } else if (ADLX_FAILED(format->IsSupportedPixelFormat(want, &can)) || !can) {
+            ReportRejected(r, "Pixel format " + fmt(want) + " is not supported on this display "
+                              "(supported: " + SupportedPixelFormats(format) + ").");
+        } else if (ADLX_FAILED(format->GetValue(&before))) {
+            ReportRejected(r, "The current pixel format could not be read, so it could not be "
+                              "restored - left unchanged.");
+        } else if (before == want) {
+            std::cout << " -> Pixel format: " << fmt(want) << " (already set)" << std::endl;
+            ++r.applied;
+        } else {
+            const ADLX_RESULT res = format->SetValue(want);
+            if (ADLX_SUCCEEDED(res))
+                undos.push_back({ "Pixel format on " + title + " -> " + fmt(before),
+                                  [format, before]() { return format->SetValue(before); } });
+            const int appliedBefore = r.applied;
+            ReportVerified(r, "Pixel format", want, fmt, res, [&](adlx_int* v) {
+                ADLX_PIXEL_FORMAT now = FORMAT_UNKNOWN;
+                const ADLX_RESULT x = format->GetValue(&now);
+                *v = now;
+                return x;
+            });
+            if (ADLX_SUCCEEDED(res)) undos.back().countedApplied = r.applied > appliedBefore;
+        }
+    }
+
+    if (!(q.temperature || q.brightness || q.contrast || q.saturation || q.hue)) return r;
 
     IADLXDisplayCustomColorPtr color;
     if (ADLX_FAILED(services->GetCustomColor(display, &color)) || !color) {
@@ -1185,6 +1389,7 @@ int main(int argc, char* argv[]) {
             TuningRequest q;
             ColorRequest cq;                        // display=... colortemp=... (per display)
             std::optional<std::string> displayArg;  // "N" or "all"
+            bool confirmSignal = true;              // confirm=0 skips the keep/restore prompt
             bool argsOk = true;
 
             // Every numeric key goes through here: a value that isn't a whole
@@ -1233,6 +1438,26 @@ int main(int argc, char* argv[]) {
                     }
                 } else if (arg.find("display=") == 0) {
                     displayArg = arg.substr(8);
+                } else if (arg.find("colordepth=") == 0) {
+                    const int d = ParseColorDepth(arg.substr(11));
+                    if (d >= 0) {
+                        cq.colorDepth = d;
+                    } else {
+                        std::cerr << " [!] Unknown colordepth value: " << arg.substr(11)
+                                  << " (use 6|8|10|12|14|16)" << std::endl;
+                        argsOk = false;
+                    }
+                } else if (arg.find("pixelformat=") == 0) {
+                    const int f = ParsePixelFormat(arg.substr(12));
+                    if (f >= 0) {
+                        cq.pixelFormat = f;
+                    } else {
+                        std::cerr << " [!] Unknown pixelformat value: " << arg.substr(12)
+                                  << " (use rgb|rgb-limited|ycbcr444|ycbcr422|ycbcr420)" << std::endl;
+                        argsOk = false;
+                    }
+                } else if (arg == "confirm=0" || arg == "confirm=1") {
+                    confirmSignal = (arg == "confirm=1");
                 } else {
                     bool known = false;
                     for (const ColorControl& c : kColorControls) {
@@ -1260,7 +1485,7 @@ int main(int argc, char* argv[]) {
             std::vector<adlx_uint> targetDisplays;
             if (argsOk && displayArg && !cq.Any()) {
                 std::cerr << " [!] display= needs at least one of colortemp=, brightness=, "
-                             "contrast=, saturation=, hue=." << std::endl;
+                             "contrast=, saturation=, hue=, colordepth=, pixelformat=." << std::endl;
                 argsOk = false;
             } else if (argsOk && cq.Any()) {
                 if (!GetDisplays(systemServices, displayServices, displays)) {
@@ -1317,15 +1542,32 @@ int main(int argc, char* argv[]) {
                         exitCode = 1;
                 }
                 ApplyResult dr;
+                std::vector<SignalUndo> undos;   // released with this branch, before Terminate()
                 for (adlx_uint d : targetDisplays) {
                     IADLXDisplayPtr display;
                     if (ADLX_FAILED(displays->At(d, &display)) || !display) {
                         ReportRejected(dr, "Display " + std::to_string(d) + " could not be opened.");
                         continue;
                     }
-                    const ApplyResult one = ApplyDisplayColor(displayServices, display, d, cq);
+                    const ApplyResult one = ApplyDisplayColor(displayServices, display, d, cq, undos);
                     dr.applied += one.applied;
                     dr.failed  += one.failed;
+                }
+                // A color depth / pixel format change may have blanked the screen.
+                // With a console to answer on, keep it only on an explicit Y;
+                // unattended runs (scheduled task, GUI) have nobody to ask.
+                if (!undos.empty() && confirmSignal && ConsoleIsInteractive() &&
+                    !ConfirmKeepSignal(15)) {
+                    for (auto it = undos.rbegin(); it != undos.rend(); ++it) {
+                        if (ADLX_SUCCEEDED(it->restore()))
+                            std::cout << " <- Restored " << it->what << std::endl;
+                        else
+                            std::cerr << " [!] Could not restore " << it->what << std::endl;
+                        // A restored change is no longer in effect: count it as failed.
+                        if (it->countedApplied) { --dr.applied; ++dr.failed; }
+                    }
+                    std::cerr << " [!] Display signal change not confirmed - restored." << std::endl;
+                    exitCode = 1;
                 }
                 if (!targetDisplays.empty()) {
                     if (dr.failed > 0)
@@ -1349,6 +1591,7 @@ int main(int argc, char* argv[]) {
             std::cout << "               (run -list to see which of these your GPU supports, and their ranges)" << std::endl;
             std::cout << "  RadTune -displays             (displays, current color values and ranges)" << std::endl;
             std::cout << "  RadTune -set display=N|all [colortemp=K] [brightness=N] [contrast=N] [saturation=N] [hue=N]" << std::endl;
+            std::cout << "               [colordepth=6|8|10|12|14|16] [pixelformat=rgb|rgb-limited|ycbcr444|ycbcr422|ycbcr420] [confirm=0]" << std::endl;
             std::cout << "  RadTune -load profile.xml [gpu=N] [fancurve=skip]" << std::endl;
             std::cout << "  RadTune -schedule <logon|startup|daily=HH:MM> <-set ...|-load ...>" << std::endl;
             std::cout << "  RadTune -schedule status | remove" << std::endl;

@@ -10,7 +10,7 @@ A lightweight command-line tool to tune AMD GPU parameters using the AMD ADLX SD
   - **VRAM**: Set Max Memory Frequency (MHz).
   - **Power**: Adjust Power Limit percentage.
   - **Fan**: Toggle Zero RPM mode.
-- **Display Color**: Per-display color temperature, brightness, contrast, saturation and hue (Adrenalin's "Custom Color").
+- **Display Color**: Per-display color temperature, brightness, contrast, saturation and hue (Adrenalin's "Custom Color"), plus color depth and pixel format.
 - **XML Profile Support**: Load and apply custom tuning profiles (`.xml`) exported from AMD Software: Adrenalin Edition, with mapping for undervolting, power limit and fan curve.
 - **Modern ADLX Integration**: Uses the latest ADLX SDK for compatibility with RDNA 2 (Navi 2x) and RDNA 3 (Navi 3x) architectures.
 
@@ -120,6 +120,8 @@ RadTune.exe -displays
 #      contrast=100          [0 .. 200]
 #      saturation=100        [0 .. 200]
 #      hue=0                 [-30 .. 30]
+#      colordepth=8          supported: 6, 8, 10
+#      pixelformat=rgb       supported: rgb, rgb-limited, ycbcr444, ycbcr422
 
 # Warmer picture on display 0
 RadTune.exe -set display=0 colortemp=5500
@@ -128,6 +130,16 @@ RadTune.exe -set display=0 colortemp=5500
 RadTune.exe -set display=all colortemp=6500 brightness=0 contrast=100 saturation=100 hue=0
 ```
 With more than one display connected, `display=N` or `display=all` is required — RadTune does not guess which screen you mean. Display keys can be mixed with GPU tuning in one `-set` (and therefore in one `-schedule`). As with every other setting, a value out of range or off the display's step is refused, and each write is read back.
+
+**Color depth and pixel format** change the video signal itself:
+```bash
+# 10-bit color on display 1
+RadTune.exe -set display=1 colordepth=10
+
+# Pixel format: rgb | rgb-limited | ycbcr444 | ycbcr422 | ycbcr420
+RadTune.exe -set display=1 pixelformat=ycbcr444
+```
+RadTune only writes a value the driver lists as supported for that display (the `supported:` column of `-displays`). Because a signal the cable or monitor can't carry can leave the screen black, a change made from a console asks you to **press Y within 15 seconds**; without it the previous setting is restored. Add `confirm=0` to skip the question in a script. A scheduled task has nobody to ask and applies the value directly — confirm it once by hand before scheduling it.
 
 ### 2b. Live Telemetry
 Reads the *real* current values (the manual tuning above only exposes the
