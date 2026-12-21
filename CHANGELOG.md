@@ -36,9 +36,9 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 - **GUI: Profile tab.** **Save profile...** writes what you tick (GPU tuning,
   fan, each display) to a RadTune profile. **Load profile...** opens a RadTune
   profile or an Adrenalin XML and puts its GPU values into the Tuning and Fan
-  tabs, where nothing is applied until **Apply now**; displays and other GPUs
-  in the file are applied on request, with the keep-or-revert countdown for
-  signal changes. **Leave the fan curve as it is** is the CLI's
+  tabs and asks whether to apply the whole profile now (GPU, fan, displays,
+  other GPUs) or leave the values in the tabs to be checked first. Signal
+  changes get the keep-or-revert countdown. **Leave the fan curve as it is** is the CLI's
   `fancurve=skip`, which the GUI could not pass until now.
 - **Several GPUs in one command.** `gpu=` opens a group, so
   `-set gpu=0 volt=-50 gpu=1 volt=-30` tunes each card with its own values and
@@ -50,11 +50,15 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 - **GUI: scheduling moved to its own Schedule tab.** It lists what the task
   re-applies - GPU tuning, fan, and each display, each with its own box -
-  instead of living under the Tuning and Fan tabs. Those keep **Apply now**.
+  instead of living under the Tuning and Fan tabs.
   Tuning and fan can be scheduled separately (only the fan curve, or
   everything but the fans).
+- **GUI: Apply covers the tab on screen.** The button under Tuning and Fan is
+  now **Apply tuning** / **Apply fan** and sends only that tab's values; it
+  used to send both tabs, including a value typed on the other one and
+  forgotten there.
 - **GUI: the Source selector on the Tuning tab is gone.** Profiles are loaded
-  from the Profile tab into the form, so **Apply now** and **Create schedule**
+  from the Profile tab into the form, so Apply and **Create schedule**
   always work from the values on screen. A schedule created from the GUI
   therefore holds a copy of the values instead of a `-load <file>` command;
   existing tasks are not touched, and the CLI can still schedule `-load`.

@@ -67,8 +67,8 @@ HWND g_gpu, g_core, g_coremin, g_volt, g_vram, g_memtiming, g_power, g_zerorpm,
 // windows (the first attempt) repaint over each other, so the Live page showed
 // through the tuning form - containers avoid the problem entirely.
 HWND g_main = nullptr;   // main window; owner of the result dialogs
-// Pages: Tuning and Fan hold settings and share the bar below them ("Apply
-// now" + status), so Apply always covers BOTH. Scheduling lives on its own
+// Pages: Tuning and Fan hold settings and share the bar below them (Apply +
+// status); Apply covers the page it is shown under. Scheduling lives on its own
 // Schedule page: there is ONE task, and that page lists everything it
 // re-applies - tuning + fan, and each display.
 HWND g_tabs, g_pageTuning, g_pageFan, g_actions, g_pageLive, g_live;
@@ -157,13 +157,12 @@ PickList* g_pendList = nullptr;          // the ticks it follows
 const wchar_t* g_pendNoun = L"schedule"; // "schedule" or "profile", for messages
 std::vector<int> g_pendGpuQueue;         // other ticked GPUs still to be read
 bool g_pendHasGpu = false;               // the command holds GPU settings
-// Load profile: the part of a loaded profile that is not for the form (other
-// GPUs, displays), and what guards a signal change made by applying it.
+// Load profile: the arguments that apply the loaded profile, and what guards
+// a signal change made by applying it.
 std::wstring g_loadRest;
 struct Signal { int index; std::wstring depth, format; };
 std::vector<Signal> g_sigBefore;         // every display's signal before the profile was applied
 std::vector<Signal> g_sigRevert;         // the displays to put back, with their old signal
-bool g_loadFilledForm = false;           // the loaded profile also put values in the form
 std::string g_profDeferred;              // the apply's output, shown once the signal is settled
 DWORD g_profDeferredCode = 0;
 
@@ -394,7 +393,7 @@ std::wstring SelectedGpu() {
 }
 
 // The -set command for the selected GPU, from the form. tuning / fan say which
-// tab's values go in (Apply now takes both).
+// tab's values go in.
 std::wstring BuildPayload(std::wstring& err, bool tuning = true, bool fan = true) {
     const std::wstring gpu = SelectedGpu();
     std::wstring tail;
@@ -432,7 +431,7 @@ std::wstring BuildPayload(std::wstring& err, bool tuning = true, bool fan = true
     }
     if (tail.empty()) {
         err = tuning && fan ? L"Enter at least one tuning value."
-            : tuning ? L"The Tuning tab has no value to take." : L"The Fan tab has no value to take.";
+            : tuning ? L"There is no value on the Tuning tab." : L"There is no value on the Fan tab.";
         return L"";
     }
     std::wstring s = L"-set";
@@ -1182,9 +1181,8 @@ bool ConfirmKeepSignal(int seconds) {
 // --- Load profile ------------------------------------------------------------
 // "RadTune -readprofile <file>" prints what a profile asks for as -set
 // arguments, one per line. The settings for the GPU shown in the form go INTO
-// the form, to be checked and applied by hand. Whatever else the profile holds
-// (displays, other GPUs) has no form to go to and can only be applied as it is,
-// so the user is asked first.
+// the form; whatever else the profile holds (displays, other GPUs) has no form
+// to go to. The user is then asked whether to apply all of it right away.
 struct ProfGroup {
     bool display = false;
     bool hasTarget = false;
@@ -1229,10 +1227,10 @@ std::vector<ProfGroup> ParseProfileOutput(const std::string& raw) {
 }
 
 // Puts a profile's GPU settings into the Tuning and Fan fields. A field the
-// profile says nothing about is emptied ("leave unchanged"), so that Apply now
-// applies the profile and nothing else. Returns the keys that could not be
-// shown because this card does not have them.
-std::wstring FillFormFromProfile(const ProfGroup& g) {
+// profile says nothing about is emptied ("leave unchanged"), so that applying
+// the tabs applies the profile and nothing else. Returns the keys that could
+// not be shown because this card does not have them.
+std::vector<std::wstring> FillFormFromProfile(const ProfGroup& g) {
     for (HWND h : { g_core, g_coremin, g_volt, g_vram, g_power, g_fanmin, g_fantarget, g_acoustic })
         SetWindowTextW(h, L"");
     SetCombo(g_memtiming, 0);
@@ -1241,7 +1239,7 @@ std::wstring FillFormFromProfile(const ProfGroup& g) {
         SetWindowTextW(g_curveT[i], L"");
         SetWindowTextW(g_curveS[i], L"");
     }
-    std::wstring skipped;
+    std::vector<std::wstring> skipped;
     for (const auto& [k, v] : g.kv) {
         bool shown = true;
         auto put = [&](HWND h, bool has) { if (has) SetWindowTextW(h, v.c_str()); else shown = false; };
@@ -1274,7 +1272,7 @@ std::wstring FillFormFromProfile(const ProfGroup& g) {
                 SetWindowTextW(g_curveS[i], points[i].second.c_str());
             }
         } else shown = false;
-        if (!shown) skipped += (skipped.empty() ? L"" : L", ") + k;
+        if (!shown) skipped.push_back(k);
     }
     return skipped;
 }
@@ -1313,7 +1311,9 @@ std::wstring RevertSignalsCommand() {
 
 void StartRun(int kind, const std::wstring& args);
 
-// A profile was read: fill the form, then offer to apply the rest.
+// A profile was read. Its GPU values go into the form, then ONE question:
+// apply the whole profile now, or leave the values in the form to be checked
+// and applied from there.
 void OnProfileRead(const std::string& raw) {
     const std::vector<ProfGroup> groups = ParseProfileOutput(raw);
     const std::wstring sel = SelectedGpu();
@@ -1330,67 +1330,72 @@ void OnProfileRead(const std::string& raw) {
     for (const ProfGroup& g : groups)
         if (!form && !g.display && !g.kv.empty() && g.target == sel) form = &g;
 
-    std::wstring msg;
+    // The command that applies the whole profile is built alongside. Settings
+    // written without a target go in front, or they would be read as part of
+    // the group before them; the form's group goes to the card the form shows.
+    std::wstring msg, front, back, others;
+    bool formValues = false, signal = false;
     if (form) {
-        const std::wstring skipped = FillFormFromProfile(*form);
+        const std::vector<std::wstring> skipped = FillFormFromProfile(*form);
+        std::wstring part, left;
         msg = L"Loaded into the Tuning and Fan tabs (GPU " + sel + L"):\r\n";
-        for (const auto& [k, v] : form->kv) msg += L"\r\n   " + k + L" = " + v;
-        msg += L"\r\n\r\nNothing is applied yet: check the values, then press Apply now.";
-        if (!skipped.empty()) msg += L"\r\n\r\nNot available on this card, so left out: " + skipped;
+        for (const auto& [k, v] : form->kv) {
+            if (std::find(skipped.begin(), skipped.end(), k) != skipped.end()) {
+                left += (left.empty() ? L"" : L", ") + k;
+                continue;
+            }
+            msg += L"\r\n   " + k + L" = " + v;
+            part += L" " + k + L"=" + v;
+        }
+        if (!left.empty()) msg += L"\r\n\r\nNot available on this card, so left out: " + left;
+        formValues = !part.empty();
+        if (formValues) back = L" gpu=" + sel + part;
     } else if (anyGpu) {
         msg = L"This profile has nothing for GPU " + sel + L", the card shown on the Tuning tab.";
     }
-
-    // Everything else. Display settings written without display= go first, or
-    // they would be read as part of the group before them.
-    std::wstring rest, restList;
-    bool signal = false;
-    for (int pass = 0; pass < 2; ++pass) {
-        for (const ProfGroup& g : groups) {
-            if (&g == form || g.kv.empty() || g.hasTarget != (pass == 1)) continue;
-            if (g.hasTarget) {
-                std::wstring token = (g.display ? L"display=" : L"gpu=") + g.target;
-                if (token.find(L' ') != std::wstring::npos) token = Quote(token);
-                rest += L" " + token;
-            }
-            for (const auto& [k, v] : g.kv) {
-                rest += L" " + k + L"=" + v;
-                if (k == L"colordepth" || k == L"pixelformat") signal = true;
-            }
-            restList += L"   " + (g.display ? (g.hasTarget ? L"display " + g.target : std::wstring(L"the display"))
-                                            : L"GPU " + g.target) + L"\r\n";
+    for (const ProfGroup& g : groups) {
+        if (&g == form || g.kv.empty()) continue;
+        std::wstring& to = g.hasTarget ? back : front;
+        if (g.hasTarget) {
+            std::wstring token = (g.display ? L"display=" : L"gpu=") + g.target;
+            if (token.find(L' ') != std::wstring::npos) token = Quote(token);
+            to += L" " + token;
         }
+        for (const auto& [k, v] : g.kv) {
+            to += L" " + k + L"=" + v;
+            if (k == L"colordepth" || k == L"pixelformat") signal = true;
+        }
+        others += L"   " + (g.display ? (g.hasTarget ? L"display " + g.target : std::wstring(L"the display"))
+                                      : L"GPU " + g.target) + L"\r\n";
     }
 
-    if (!form && rest.empty()) {
+    const std::wstring all = front + back;
+    if (all.empty()) {
         SetStatus(L"");
         MessageBoxW(g_main, msg.empty() ? L"The profile holds no settings." : msg.c_str(),
                     L"RadTune", MB_OK | MB_ICONWARNING);
         return;
     }
-    g_loadFilledForm = form != nullptr;
-    SetStatus(form ? L"Profile loaded into the Tuning and Fan tabs - not applied yet." : L"");
-    if (rest.empty()) {
-        MessageBoxW(g_main, msg.c_str(), L"RadTune", MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-    msg += std::wstring(msg.empty() ? L"The profile holds" : L"\r\n\r\nThe profile also holds") +
-           L" settings for:\r\n\r\n" + restList + L"\r\nApply those now?";
+    if (others.empty()) msg += L"\r\n";
+    else msg += std::wstring(msg.empty() ? L"The profile holds" : L"\r\n\r\nThe profile also holds") +
+                L" settings for:\r\n\r\n" + others;
+    msg += L"\r\nApply the profile now?\r\n\r\nYes - everything listed here is applied right away.\r\n"
+           L"No - nothing is applied.";
+    if (formValues) msg += L" The values stay in the Tuning and Fan tabs, to be checked and applied from there.";
+    SetStatus(formValues ? L"Profile loaded into the Tuning and Fan tabs - not applied yet." : L"");
     if (MessageBoxW(g_main, msg.c_str(), L"RadTune", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
 
-    g_loadRest = rest;
+    g_loadRest = all;
     g_dispLoaded = false;   // the Display tab would go on showing the old values
     // A color depth or pixel format the cable cannot carry can blank a screen:
     // record every display's signal first, so that it can be put back.
     if (signal) StartRun(RUN_PROF_BEFORE, L"-getdisplay display=all");
-    else StartRun(RUN_PROF_REST, L"-set" + rest);
+    else StartRun(RUN_PROF_REST, L"-set" + all);
 }
 
-// The rest of a loaded profile was applied: say how it went, and that the
-// values put in the form are still waiting for Apply now.
+// A loaded profile was applied: say how it went.
 void ShowProfileRestResult(const std::string& out, DWORD code) {
-    SetStatus(code != 0 ? L"Failed."
-              : g_loadFilledForm ? L"Done - the Tuning and Fan values are not applied yet." : L"Done.");
+    SetStatus(code != 0 ? L"Failed." : L"Profile applied.");
     ShowResultDialog(out, code);
 }
 
@@ -1559,9 +1564,13 @@ void OnRunResult(int kind, const std::string& raw, DWORD exitCode) {
     }
 }
 
+// The Apply button under Tuning and Fan applies the tab it is shown under, and
+// only that one: a value typed on the other tab and forgotten there must not
+// ride along unseen.
 void OnApply() {
+    const int tab = (int)SendMessageW(g_tabs, TCM_GETCURSEL, 0, 0);
     std::wstring err;
-    const std::wstring payload = BuildPayload(err);
+    const std::wstring payload = BuildPayload(err, tab == 0, tab == 1);
     if (payload.empty()) { MessageBoxW(g_main, err.c_str(), L"RadTune", MB_OK | MB_ICONWARNING); return; }
     StartRun(RUN_SHOW, payload);
 }
@@ -1877,12 +1886,12 @@ void BuildUi(HWND w) {
                   L"Clear all ten boxes to leave the curve as it is.",
        SS_LEFT, 0, LBLX, y, GW - 32, 32, f, -1, g_font);
 
-    // ---- Shared bar under Tuning and Fan: Apply covers BOTH pages ----
+    // ---- Shared bar under Tuning and Fan: Apply covers the page on screen ----
     HWND a = g_actions;
-    MkButton(a, IDC_APPLY, L"Apply now", M, 0, 200, 32);
+    MkButton(a, IDC_APPLY, L"Apply tuning", M, 0, 200, 32);   // renamed with the tab, see TCN_SELCHANGE
     // Status line (results are reported in a dialog, not a panel).
     g_status = Mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, M + 216, 7, GW - 216, 20, a, IDC_OUTPUT, g_font);
-    Mk(L"STATIC", L"Applies the Tuning and Fan values together. They are lost at reboot: "
+    Mk(L"STATIC", L"Applies the values on this tab. They are lost at reboot: "
                   L"to re-apply them at logon, see the Schedule tab.",
        SS_LEFT, 0, M, 44, GW, 36, a, -1, g_font);
 
@@ -1919,7 +1928,7 @@ void BuildUi(HWND w) {
     g_skipFan = Below(g_prof, Mk(L"BUTTON", L"Leave the fan curve as it is  (do not load it from the profile)",
                                  WS_TABSTOP | BS_AUTOCHECKBOX, 0, LBLX, ly + 62, GW - 32, 22, pf, IDC_SKIPFAN, g_font));
     Below(g_prof, Mk(L"STATIC", L"Opens a RadTune profile (.radtune) or one exported from AMD Adrenalin (.xml). "
-                                L"Its GPU values go into the Tuning and Fan tabs and are not applied until you press Apply now.",
+                                L"Its GPU values go into the Tuning and Fan tabs, and you are asked whether to apply the profile right away.",
                      SS_LEFT, 0, LBLX, ly + 88, GW - 32, 36, pf, -1, g_font));
     g_profStatus = Below(g_prof, Mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, M, ly + 132 + 10, GW, 20, pf, -1, g_font));
 
@@ -2102,6 +2111,11 @@ LRESULT CALLBACK WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             ShowWindow(g_pageTuning,  sel == 0 ? SW_SHOW : SW_HIDE);
             ShowWindow(g_pageFan,     sel == 1 ? SW_SHOW : SW_HIDE);
             ShowWindow(g_actions,     sel <= 1 ? SW_SHOW : SW_HIDE);
+            if (sel <= 1) {   // the button says which tab it applies
+                HWND apply = GetDlgItem(g_actions, IDC_APPLY);
+                SetWindowTextW(apply, sel == 0 ? L"Apply tuning" : L"Apply fan");
+                InvalidateRect(apply, nullptr, TRUE);
+            }
             ShowWindow(g_pageDisplay, sel == 2 ? SW_SHOW : SW_HIDE);
             ShowWindow(g_pageProfile, sel == 3 ? SW_SHOW : SW_HIDE);
             ShowWindow(g_pageAuto,    sel == 4 ? SW_SHOW : SW_HIDE);
