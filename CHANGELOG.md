@@ -27,6 +27,8 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 - **GUI: Display tab** - per-monitor sliders, color depth and pixel format, with
   a keep-or-revert countdown after a signal change.
 - `-getdisplay [display=N|all]`: machine-readable display values for the GUI.
+- **GUI: "Leave the fan curve as it is"** for the Load profile source - the
+  CLI's `fancurve=skip`, which the GUI could not pass until now.
 - **Several GPUs in one command.** `gpu=` opens a group, so
   `-set gpu=0 volt=-50 gpu=1 volt=-30` tunes each card with its own values and
   one scheduled task covers them all. After `-load`, the first `gpu=` is the

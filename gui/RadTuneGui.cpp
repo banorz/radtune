@@ -45,7 +45,7 @@ enum : int {
     IDC_TABS, IDC_REFRESH, IDC_LIVE,
     IDC_FANMIN, IDC_FANTARGET, IDC_ACOUSTIC,
     IDC_DISPLAY, IDC_DISP_READ, IDC_DISP_APPLY, IDC_DISP_DEPTH, IDC_DISP_FORMAT,
-    IDC_KEEP, IDC_REVERT,
+    IDC_KEEP, IDC_REVERT, IDC_SKIPFAN,
     IDC_DISP_BAR,                        // display sliders: IDC_DISP_BAR + i
     IDC_SCHED_DISP = IDC_DISP_BAR + 8,   // Schedule tab display boxes: IDC_SCHED_DISP + i
     IDC_SCHED_GPU = IDC_SCHED_DISP + 8,  // Schedule tab GPU boxes: IDC_SCHED_GPU + i
@@ -56,7 +56,7 @@ constexpr int CURVE_POINTS = 5;   // ADLX manual fan curve: 5 (temperature, spee
 
 HFONT g_font = nullptr, g_mono = nullptr, g_title = nullptr, g_sub = nullptr;
 HWND g_source, g_gpu, g_core, g_coremin, g_volt, g_vram, g_memtiming, g_power, g_zerorpm,
-     g_profile, g_browse, g_trigger, g_time, g_status;
+     g_profile, g_browse, g_skipFan, g_trigger, g_time, g_status;
 // Tab strip and its two pages. Each page is a container child window holding
 // that tab's controls; exactly one is visible at a time. Overlapping sibling
 // windows (the first attempt) repaint over each other, so the Live page showed
@@ -259,6 +259,7 @@ void SaveSettings() {
     std::wstring sched;
     for (const std::wstring& n : g_dispSched) sched += (sched.empty() ? L"" : L"|") + n;
     RegWrite(L"dispsched", sched);
+    RegWrite(L"skipfan", SendMessageW(g_skipFan, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0");
     std::wstring gs;
     for (int i : g_schedGpus) gs += (gs.empty() ? L"" : L"|") + std::to_wstring(i);
     RegWrite(L"schedgpus", gs.empty() ? L"none" : gs);   // "none" = deliberately no GPU, not "never chosen"
@@ -280,6 +281,7 @@ void LoadSettings() {
         if (bar == std::wstring::npos) break;
         p = bar + 1;
     }
+    SendMessageW(g_skipFan, BM_SETCHECK, RegRead(L"skipfan") == L"1" ? BST_CHECKED : BST_UNCHECKED, 0);
     g_schedGpus.clear();
     const std::wstring gs = RegRead(L"schedgpus");
     if (gs.empty()) {
@@ -350,6 +352,7 @@ void UpdateSourceState() {
     }
     EnableWindow(g_profile, profile);
     EnableWindow(g_browse, profile);
+    EnableWindow(g_skipFan, profile);
 }
 
 // The GPU dropdown lists device names; the CLI wants the index.
@@ -365,6 +368,8 @@ std::wstring BuildPayload(std::wstring& err) {
         if (path.empty()) { err = L"Select a profile .xml file first."; return L""; }
         std::wstring s = L"-load " + Quote(path);
         if (!gpu.empty()) s += L" gpu=" + gpu;
+        // Adrenalin writes a fan curve into every export, wanted or not.
+        if (SendMessageW(g_skipFan, BM_GETCHECK, 0, 0) == BST_CHECKED) s += L" fancurve=skip";
         return s;
     }
     std::wstring tail;
@@ -1417,7 +1422,10 @@ void BuildUi(HWND w) {
     MkLabel(p, L"Profile .xml", LBLX, y + 4, FLDX - LBLX - 8);
     g_profile = MkEdit(p, IDC_PROFILE, FLDX, y, GW - (FLDX - M) - 120);
     g_browse = MkButton(p, IDC_BROWSE, L"Browse...", M + GW - 104, y - 1, 88, 26);
-    y += 34;
+    y += 28;
+    g_skipFan = Mk(L"BUTTON", L"Leave the fan curve as it is  (do not load it from the profile)",
+                   WS_TABSTOP | BS_AUTOCHECKBOX, 0, FLDX, y, GW - (FLDX - M) - 16, 22, p, IDC_SKIPFAN, g_font);
+    y += 30;
 
     // Device list is filled at startup from "-gpus"; the CLI takes the index.
     MkLabel(p, L"GPU", LBLX, y + 4, FLDX - LBLX - 8);

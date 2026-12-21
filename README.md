@@ -218,6 +218,7 @@ Prefer not to type commands? `RadTuneGUI.exe` is a small native frontend for the
 - It **reads the card at startup** — the form shows the GPU's real values without pressing anything. **Read from GPU** re-reads on demand.
 - Fields your card doesn't support are **disabled** (e.g. Core min on RX 9000). The **GPU dropdown** lists your actual cards; the **VRAM mem timing** dropdown lists only the presets *your* card supports.
 - The fan curve is five points (temperature °C → fan speed %). Fill all ten boxes to change it, or clear them all to leave it as it is.
+- With **Load profile** as the source, tick **Leave the fan curve as it is** to load everything but the profile's fan curve (the CLI's `fancurve=skip`) — Adrenalin writes a curve into every export, wanted or not.
 - The **Live** tab shows telemetry refreshed once a second (streamed from a single `RadTune -monitor watch=1000` process, started when you open the tab and stopped when you leave it).
 - Results appear in a **dialog**, with an error icon when something was rejected.
 - The form **remembers your last settings** between runs (stored under `HKCU\Software\RadTune`).
