@@ -52,7 +52,9 @@ enum : int {
     IDC_SCHED_GPU = IDC_SCHED_DISP + 8,  // Schedule tab GPU boxes: IDC_SCHED_GPU + i
     IDC_PROF_DISP = IDC_SCHED_GPU + 8,   // Profile tab display boxes
     IDC_PROF_GPU = IDC_PROF_DISP + 8,    // Profile tab GPU boxes
-    IDC_CURVE = IDC_PROF_GPU + 8         // fan curve edits: IDC_CURVE + i (temperature), IDC_CURVE + 5 + i (speed)
+    IDC_SCHED_FAN = IDC_PROF_GPU + 8,    // Schedule tab fan boxes
+    IDC_PROF_FAN = IDC_SCHED_FAN + 8,    // Profile tab fan boxes
+    IDC_CURVE = IDC_PROF_FAN + 8         // fan curve edits: IDC_CURVE + i (temperature), IDC_CURVE + 5 + i (speed)
 };
 
 constexpr int CURVE_POINTS = 5;   // ADLX manual fan curve: 5 (temperature, speed) points
@@ -114,7 +116,9 @@ bool g_dispVerify = false;
 std::wstring g_prevDepth, g_prevFormat, g_dispSentIndex;
 std::string g_dispDeferred;   // failed Apply output, shown once the signal is settled
 DWORD g_dispDeferredCode = 0;
-// ---- Tick lists: "what to include", one box per GPU and one per display.
+// ---- Tick lists: "what to include". Per GPU one box for its tuning and one
+// for its fan settings (someone else may be driving the fans, or the curve may
+// be the only thing wanted back), and one box per display.
 // The Schedule tab has one (what the task re-applies) and the Profile tab
 // another (what a saved profile holds). Displays are remembered by NAME (an
 // index changes when a monitor is unplugged, a name doesn't); GPUs by index
@@ -124,20 +128,22 @@ constexpr int SCHED_GPU_ROWS = 4;    // GPU boxes
 constexpr int SCHED_GROUP_BASE = 258;   // box height a page is first laid out with, before the rows are counted
 struct MovedCtl { HWND h; int x, y; };
 struct PickList {
-    const wchar_t* regGpus;              // registry value names
-    const wchar_t* regDisps;
-    int idGpu, idDisp;                   // control id of the first GPU / display box
-    HWND page = nullptr, group = nullptr, gpuBox[SCHED_GPU_ROWS] = {}, dispLabel = nullptr,
-         dispBox[SCHED_ROWS] = {};
+    const wchar_t* regGpus;              // registry value names: GPUs ticked for tuning,
+    const wchar_t* regFans;              // GPUs ticked for fan,
+    const wchar_t* regDisps;             // displays
+    int idGpu, idFan, idDisp;            // control id of the first tuning / fan / display box
+    HWND page = nullptr, group = nullptr, gpuLabel[SCHED_GPU_ROWS] = {}, gpuBox[SCHED_GPU_ROWS] = {},
+         fanBox[SCHED_GPU_ROWS] = {}, dispLabel = nullptr, dispBox[SCHED_ROWS] = {};
     int top = 0, width = 0;              // top and width of the box
     std::vector<MovedCtl> below;         // everything under the box; slides with its height
     std::vector<int> gpuRows;            // GPU index shown on each visible GPU row
-    std::vector<int> gpus;               // ticked GPUs
+    std::vector<int> gpus;               // GPUs ticked for tuning
+    std::vector<int> fans;               // GPUs ticked for fan
     std::vector<std::wstring> dispRows;  // display name shown on each visible display row
     std::vector<std::wstring> disps;     // ticked displays
 };
-PickList g_sched{ L"schedgpus", L"dispsched", IDC_SCHED_GPU, IDC_SCHED_DISP };
-PickList g_prof { L"profgpus",  L"profdisps", IDC_PROF_GPU,  IDC_PROF_DISP };
+PickList g_sched{ L"schedgpus", L"schedfans", L"dispsched", IDC_SCHED_GPU, IDC_SCHED_FAN, IDC_SCHED_DISP };
+PickList g_prof { L"profgpus",  L"proffans",  L"profdisps", IDC_PROF_GPU,  IDC_PROF_FAN,  IDC_PROF_DISP };
 HWND g_pageAuto, g_autoStatus, g_pageProfile, g_profStatus;
 std::vector<std::wstring> g_gpuNames;    // GPUs, as -gpus listed them
 std::vector<std::wstring> g_dispNames;   // connected displays, as last read
@@ -295,11 +301,13 @@ void SaveSettings() {
     c(g_trigger, L"trigger"); e(g_time, L"time");
     RegWrite(L"skipfan", SendMessageW(g_skipFan, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0");
     for (const PickList* L : { &g_sched, &g_prof }) {
-        std::wstring ds, gs;
+        std::wstring ds, gs, fs;
         for (const std::wstring& n : L->disps) ds += (ds.empty() ? L"" : L"|") + n;
         for (int i : L->gpus) gs += (gs.empty() ? L"" : L"|") + std::to_wstring(i);
+        for (int i : L->fans) fs += (fs.empty() ? L"" : L"|") + std::to_wstring(i);
         RegWrite(L->regDisps, ds);
         RegWrite(L->regGpus, gs.empty() ? L"none" : gs);   // "none" = deliberately no GPU, not "never chosen"
+        RegWrite(L->regFans, fs.empty() ? L"none" : fs);
     }
 }
 
@@ -319,6 +327,12 @@ void LoadSettings() {
         if (gs.empty()) L->gpus.push_back(_wtoi(RegRead(L"gpu").c_str()));
         else if (gs != L"none")
             for (const std::wstring& n : SplitBar(gs)) L->gpus.push_back(_wtoi(n.c_str()));
+        // Fan had no box of its own before: never chosen = it goes with the tuning.
+        L->fans.clear();
+        const std::wstring fs = RegRead(L->regFans);
+        if (fs.empty()) L->fans = L->gpus;
+        else if (fs != L"none")
+            for (const std::wstring& n : SplitBar(fs)) L->fans.push_back(_wtoi(n.c_str()));
     }
 }
 
@@ -379,38 +393,48 @@ std::wstring SelectedGpu() {
     return std::to_wstring(i < 0 ? 0 : i);
 }
 
-std::wstring BuildPayload(std::wstring& err) {
+// The -set command for the selected GPU, from the form. tuning / fan say which
+// tab's values go in (Apply now takes both).
+std::wstring BuildPayload(std::wstring& err, bool tuning = true, bool fan = true) {
     const std::wstring gpu = SelectedGpu();
     std::wstring tail;
     auto add = [&](HWND h, const wchar_t* key) {
         const std::wstring v = Trim(GetText(h));
         if (!v.empty()) tail += L" " + std::wstring(key) + L"=" + v;
     };
-    add(g_core, L"core"); add(g_coremin, L"coremin"); add(g_volt, L"volt");
-    add(g_vram, L"vram"); add(g_power, L"power");
-    const int mt = ComboSel(g_memtiming);  // 0 = leave unchanged, else preset
-    if (mt > 0 && mt < (int)g_memtimingTokens.size())
-        tail += L" memtiming=" + g_memtimingTokens[mt];
-    const int zr = ComboSel(g_zerorpm);   // 0 leave, 1 enable, 2 disable
-    if (zr == 1) tail += L" zerorpm=1";
-    else if (zr == 2) tail += L" zerorpm=0";
-    add(g_fanmin, L"fanmin"); add(g_fantarget, L"fantarget"); add(g_acoustic, L"acoustic");
-
-    // Fan curve: all points or none. A half-filled curve has no sensible meaning.
-    std::wstring curve;
-    int filled = 0;
-    for (int i = 0; i < CURVE_POINTS; ++i) {
-        const std::wstring t = Trim(GetText(g_curveT[i])), s = Trim(GetText(g_curveS[i]));
-        filled += !t.empty() + !s.empty();
-        curve += (i ? L"," : L"") + t + L":" + s;
+    if (tuning) {
+        add(g_core, L"core"); add(g_coremin, L"coremin"); add(g_volt, L"volt");
+        add(g_vram, L"vram"); add(g_power, L"power");
+        const int mt = ComboSel(g_memtiming);  // 0 = leave unchanged, else preset
+        if (mt > 0 && mt < (int)g_memtimingTokens.size())
+            tail += L" memtiming=" + g_memtimingTokens[mt];
     }
-    if (filled == 2 * CURVE_POINTS) {
-        tail += L" fancurve=" + curve;
-    } else if (filled > 0) {
-        err = L"Fill in every fan curve point (temperature and speed), or clear them all to leave the curve unchanged.";
+    if (fan) {
+        const int zr = ComboSel(g_zerorpm);   // 0 leave, 1 enable, 2 disable
+        if (zr == 1) tail += L" zerorpm=1";
+        else if (zr == 2) tail += L" zerorpm=0";
+        add(g_fanmin, L"fanmin"); add(g_fantarget, L"fantarget"); add(g_acoustic, L"acoustic");
+
+        // Fan curve: all points or none. A half-filled curve has no sensible meaning.
+        std::wstring curve;
+        int filled = 0;
+        for (int i = 0; i < CURVE_POINTS; ++i) {
+            const std::wstring t = Trim(GetText(g_curveT[i])), sp = Trim(GetText(g_curveS[i]));
+            filled += !t.empty() + !sp.empty();
+            curve += (i ? L"," : L"") + t + L":" + sp;
+        }
+        if (filled == 2 * CURVE_POINTS) {
+            tail += L" fancurve=" + curve;
+        } else if (filled > 0) {
+            err = L"Fill in every fan curve point (temperature and speed), or clear them all to leave the curve unchanged.";
+            return L"";
+        }
+    }
+    if (tail.empty()) {
+        err = tuning && fan ? L"Enter at least one tuning value."
+            : tuning ? L"The Tuning tab has no value to take." : L"The Fan tab has no value to take.";
         return L"";
     }
-    if (tail.empty()) { err = L"Enter at least one tuning value."; return L""; }
     std::wstring s = L"-set";
     if (!gpu.empty()) s += L" gpu=" + gpu;
     return s + tail;
@@ -616,7 +640,7 @@ bool ParseGetOutput(const std::string& raw) {
 // Turns "-get" output into the settings part of a -set command: what that GPU
 // holds right now, written the way the form would send it. Empty when the card
 // reported nothing that can be set.
-std::wstring GpuValuesFromGet(const std::string& raw) {
+std::wstring GpuValuesFromGet(const std::string& raw, bool tuning, bool fan) {
     const std::string clean = CleanOutput(raw);
     std::vector<std::pair<std::string, std::wstring>> kv;
     std::wstring mtSupported;
@@ -636,11 +660,12 @@ std::wstring GpuValuesFromGet(const std::string& raw) {
     for (const auto& [key, v] : kv) {
         if (v.empty() || v.find(L' ') != std::wstring::npos) continue;
         bool take = false;
-        for (const char* k : { "core", "coremin", "volt", "vram", "power", "zerorpm",
-                               "fanmin", "fantarget", "acoustic", "fancurve" })
-            if (key == k) take = true;
+        for (const char* k : { "core", "coremin", "volt", "vram", "power" })
+            if (key == k) take = tuning;
+        for (const char* k : { "zerorpm", "fanmin", "fantarget", "acoustic", "fancurve" })
+            if (key == k) take = fan;
         // A timing preset the card does not list would only be refused later.
-        if (key == "memtiming") take = mtSupported.find(L"," + v + L",") != std::wstring::npos;
+        if (key == "memtiming") take = tuning && mtSupported.find(L"," + v + L",") != std::wstring::npos;
         if (take) out += L" " + AcpToWide(key) + L"=" + v;
     }
     return out;
@@ -766,41 +791,63 @@ void FillSignalCombo(HWND combo, std::vector<std::wstring>& tokens, const std::w
 }
 
 // Rebuilds the boxes of a tick list.
-// GPUs: one per card; with a single card it is the plain "GPU tuning and fan"
-// box. The card selected on the Tuning tab is taken with the values in the
-// form, any other with what it holds at that moment.
+// GPUs: a tuning box and a fan box per card. The card selected on the Tuning
+// tab is taken with the values in the form, any other with what it holds at
+// that moment.
 // Displays: one per connected display name. Something ticked that is not there
 // right now stays listed, so it can still be seen and unticked.
 void RefreshPickList(PickList& L) {
     if (!L.group) return;   // page not built yet
     const int sel = _wtoi(SelectedGpu().c_str());
+    const int known = (int)g_gpuNames.size();
+    auto ticked = [](const std::vector<int>& v, int g) { return std::find(v.begin(), v.end(), g) != v.end(); };
     L.gpuRows.clear();
-    if (g_gpuNames.empty()) L.gpuRows.push_back(sel);   // list not read yet
-    for (int i = 0; i < (int)g_gpuNames.size(); ++i) L.gpuRows.push_back(i);
-    if (!g_gpuNames.empty())
-        for (int i : L.gpus)
-            if (i >= (int)g_gpuNames.size()) L.gpuRows.push_back(i);
+    if (known == 0) L.gpuRows.push_back(sel);   // list not read yet
+    for (int i = 0; i < known; ++i) L.gpuRows.push_back(i);
+    if (known > 0)
+        for (const std::vector<int>* v : { &L.gpus, &L.fans })
+            for (int i : *v)
+                if (i >= known && !ticked(L.gpuRows, i)) L.gpuRows.push_back(i);
     if (L.gpuRows.size() > SCHED_GPU_ROWS) L.gpuRows.resize(SCHED_GPU_ROWS);
     const bool several = L.gpuRows.size() > 1;
 
     int y = L.top + 26;
+    const int full = L.width - 32;                    // a box as wide as the list
+    const int tuneW = 76, fanW = 56;                  // the two small boxes of a card's row
+    const int fanX = LBLX + full - fanW, tuneX = fanX - tuneW - 8;
     for (int i = 0; i < SCHED_GPU_ROWS; ++i) {
-        HWND b = L.gpuBox[i];
-        if (i >= (int)L.gpuRows.size()) { ShowWindow(b, SW_HIDE); continue; }
-        const int g = L.gpuRows[i];
-        std::wstring label = L"GPU tuning and fan  (the values on the Tuning and Fan tabs)";
-        if (several) {
-            label = L"GPU " + std::to_wstring(g);
-            if (g >= (int)g_gpuNames.size()) label += L"  (not found)";
-            else label += L": " + g_gpuNames[g] + (g == sel ? L"  -  the values on the Tuning and Fan tabs"
-                                                            : L"  -  what it is set to now");
+        HWND label = L.gpuLabel[i], tune = L.gpuBox[i], fan = L.fanBox[i];
+        if (i >= (int)L.gpuRows.size()) {
+            for (HWND h : { label, tune, fan }) ShowWindow(h, SW_HIDE);
+            continue;
         }
-        SetWindowTextW(b, label.c_str());
-        const bool on = std::find(L.gpus.begin(), L.gpus.end(), g) != L.gpus.end();
-        SendMessageW(b, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
-        SetWindowPos(b, nullptr, LBLX, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-        ShowWindow(b, SW_SHOW);
-        y += 26;
+        const int g = L.gpuRows[i];
+        SendMessageW(tune, BM_SETCHECK, ticked(L.gpus, g) ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(fan,  BM_SETCHECK, ticked(L.fans, g) ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (!several) {
+            // One card: two plain rows, each named after the tab it takes its values from.
+            ShowWindow(label, SW_HIDE);
+            SetWindowTextW(tune, L"GPU tuning  (the values on the Tuning tab)");
+            SetWindowTextW(fan,  L"Fan  (the values on the Fan tab)");
+            SetWindowPos(tune, nullptr, LBLX, y, full, 22, SWP_NOZORDER);
+            SetWindowPos(fan,  nullptr, LBLX, y + 26, full, 22, SWP_NOZORDER);
+            y += 52;
+        } else {
+            // Several cards: one row each - its name, then the two boxes.
+            std::wstring text = L"GPU " + std::to_wstring(g);
+            if (g >= known) text += L"  (not found)";
+            else text += L": " + g_gpuNames[g] + (g == sel ? L"  -  the values on the tabs" : L"  -  what it is set to now");
+            SetWindowTextW(label, text.c_str());
+            SetWindowTextW(tune, L"Tuning");
+            SetWindowTextW(fan,  L"Fan");
+            SetWindowPos(label, nullptr, LBLX, y + 2, tuneX - LBLX - 8, 20, SWP_NOZORDER);
+            SetWindowPos(tune, nullptr, tuneX, y, tuneW, 22, SWP_NOZORDER);
+            SetWindowPos(fan,  nullptr, fanX, y, fanW, 22, SWP_NOZORDER);
+            ShowWindow(label, SW_SHOW);
+            y += 26;
+        }
+        ShowWindow(tune, SW_SHOW);
+        ShowWindow(fan, SW_SHOW);
     }
     y += 8;
     SetWindowPos(L.dispLabel, nullptr, LBLX, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
@@ -929,14 +976,17 @@ bool ParseDisplayOutput(const std::string& raw) {
 }
 
 // A box of a tick list was clicked.
-void OnTogglePick(PickList& L, bool gpu, int row) {
-    if (gpu) {
+enum { PICK_TUNING, PICK_FAN, PICK_DISPLAY };
+void OnTogglePick(PickList& L, int kind, int row) {
+    if (kind != PICK_DISPLAY) {
         if (row < 0 || row >= (int)L.gpuRows.size()) return;
         const int g = L.gpuRows[row];
-        const bool on = SendMessageW(L.gpuBox[row], BM_GETCHECK, 0, 0) == BST_CHECKED;
-        const auto it = std::find(L.gpus.begin(), L.gpus.end(), g);
-        if (on && it == L.gpus.end()) L.gpus.push_back(g);
-        if (!on && it != L.gpus.end()) L.gpus.erase(it);
+        std::vector<int>& v = kind == PICK_FAN ? L.fans : L.gpus;
+        HWND box = kind == PICK_FAN ? L.fanBox[row] : L.gpuBox[row];
+        const bool on = SendMessageW(box, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        const auto it = std::find(v.begin(), v.end(), g);
+        if (on && it == v.end()) v.push_back(g);
+        if (!on && it != v.end()) v.erase(it);
     } else {
         if (row < 0 || row >= (int)L.dispRows.size()) return;
         const std::wstring name = L.dispRows[row];
@@ -1397,12 +1447,14 @@ void OnRunResult(int kind, const std::string& raw, DWORD exitCode) {
     } else if (kind == RUN_SCHED_GPU) {
         // Another ticked GPU answered: its current values become its group.
         const int g = g_pendGpuQueue.empty() ? 0 : g_pendGpuQueue.front();
-        const std::wstring values = exitCode == 0 ? GpuValuesFromGet(raw) : L"";
+        const auto has = [g](const std::vector<int>& v) { return std::find(v.begin(), v.end(), g) != v.end(); };
+        const std::wstring values = exitCode == 0 && g_pendList
+            ? GpuValuesFromGet(raw, has(g_pendList->gpus), has(g_pendList->fans)) : L"";
         if (values.empty()) {
             g_pendGpuQueue.clear();
             SetStatus(L"Failed.");
             if (exitCode != 0) ShowResultDialog(raw, exitCode);
-            else MessageBoxW(g_main, (L"GPU " + std::to_wstring(g) + L" reported no tuning values, so there is nothing "
+            else MessageBoxW(g_main, (L"GPU " + std::to_wstring(g) + L" reported no values for what is ticked, so there is nothing "
                                       L"of it for the " + g_pendNoun + L". Untick it.").c_str(),
                              L"RadTune", MB_OK | MB_ICONWARNING);
         } else {
@@ -1522,26 +1574,29 @@ void OnApply() {
 // and OnRunResult appends each answer to g_pending.
 bool PreparePayload(PickList& L, const wchar_t* noun, std::wstring& payload) {
     const int sel = _wtoi(SelectedGpu().c_str());
-    bool selTicked = false;
-    std::vector<int> others;
+    auto ticked = [](const std::vector<int>& v, int g) { return std::find(v.begin(), v.end(), g) != v.end(); };
+    const bool selTuning = ticked(L.gpus, sel), selFan = ticked(L.fans, sel);
+    std::vector<int> others, missing;
+    for (const std::vector<int>* v : { &L.gpus, &L.fans })
+        for (int g : *v) {
+            if (g == sel) continue;
+            std::vector<int>& to = (g >= 0 && g < (int)g_gpuNames.size()) ? others : missing;
+            if (!ticked(to, g)) to.push_back(g);
+        }
     std::wstring gone;
-    for (int g : L.gpus) {
-        if (g == sel) selTicked = true;
-        else if (g >= 0 && g < (int)g_gpuNames.size()) others.push_back(g);
-        else gone += (gone.empty() ? L"GPU " : L", GPU ") + std::to_wstring(g);
-    }
-    if (!selTicked && others.empty() && L.disps.empty()) {
-        MessageBoxW(g_main, (std::wstring(L"Nothing for the ") + noun + L": tick a GPU or at least one display.").c_str(),
+    for (int g : missing) gone += (gone.empty() ? L"GPU " : L", GPU ") + std::to_wstring(g);
+    if (!selTuning && !selFan && others.empty() && L.disps.empty()) {
+        MessageBoxW(g_main, (std::wstring(L"Nothing for the ") + noun + L": tick GPU tuning, Fan or at least one display.").c_str(),
                     L"RadTune", MB_OK | MB_ICONWARNING);
         return false;
     }
     payload = L"-set";   // no values from the form
-    if (selTicked) {
+    if (selTuning || selFan) {
         std::wstring err;
-        payload = BuildPayload(err);
+        payload = BuildPayload(err, selTuning, selFan);
         if (payload.empty()) {
-            if (!L.disps.empty() || !others.empty())
-                err += std::wstring(L"\r\n\r\nTo leave this GPU out of the ") + noun + L", untick it.";
+            if (!L.disps.empty() || !others.empty() || selTuning != selFan)
+                err += std::wstring(L"\r\n\r\nTo leave it out of the ") + noun + L", untick it.";
             MessageBoxW(g_main, err.c_str(), L"RadTune", MB_OK | MB_ICONWARNING);
             return false;
         }
@@ -1551,7 +1606,7 @@ bool PreparePayload(PickList& L, const wchar_t* noun, std::wstring& payload) {
                     L"RadTune", MB_OK | MB_ICONWARNING);
     g_pendList = &L;
     g_pendNoun = noun;
-    g_pendHasGpu = selTicked;
+    g_pendHasGpu = selTuning || selFan;
     g_pendGpuQueue = others;
     return true;
 }
@@ -1710,9 +1765,13 @@ void BuildPickList(PickList& L, HWND page, int top, int width, const wchar_t* ti
     L.width = width;
     L.group = MkGroup(page, title, M, top, width, SCHED_GROUP_BASE);
     int y = top + 26;
-    for (int i = 0; i < SCHED_GPU_ROWS; ++i)
+    for (int i = 0; i < SCHED_GPU_ROWS; ++i) {
+        L.gpuLabel[i] = Mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, LBLX, y, width - 32, 20, page, -1, g_font);
         L.gpuBox[i] = Mk(L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX, 0,
                          LBLX, y, width - 32, 22, page, L.idGpu + i, g_font);
+        L.fanBox[i] = Mk(L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX, 0,
+                         LBLX, y, width - 32, 22, page, L.idFan + i, g_font);
+    }
     y += 34;
     L.dispLabel = Mk(L"STATIC", dispHint, SS_LEFT, 0, LBLX, y, width - 32, 20, page, -1, g_font);
     y += 26;
@@ -2064,8 +2123,9 @@ LRESULT CALLBACK WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
         for (PickList* L : { &g_sched, &g_prof }) {
             const int id = LOWORD(wp);
-            if (id >= L->idDisp && id < L->idDisp + SCHED_ROWS) { OnTogglePick(*L, false, id - L->idDisp); return 0; }
-            if (id >= L->idGpu && id < L->idGpu + SCHED_GPU_ROWS) { OnTogglePick(*L, true, id - L->idGpu); return 0; }
+            if (id >= L->idDisp && id < L->idDisp + SCHED_ROWS) { OnTogglePick(*L, PICK_DISPLAY, id - L->idDisp); return 0; }
+            if (id >= L->idGpu && id < L->idGpu + SCHED_GPU_ROWS) { OnTogglePick(*L, PICK_TUNING, id - L->idGpu); return 0; }
+            if (id >= L->idFan && id < L->idFan + SCHED_GPU_ROWS) { OnTogglePick(*L, PICK_FAN, id - L->idFan); return 0; }
         }
         switch (LOWORD(wp)) {
         case IDC_DISPLAY:

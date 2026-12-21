@@ -33,7 +33,7 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   file can hold several GPUs and displays. `-load` tells a RadTune profile from
   an Adrenalin XML by its content. `-readprofile <file>` prints what a profile
   of either kind asks for without applying anything.
-- **GUI: Profile tab.** **Save profile...** writes what you tick (GPU tuning and
+- **GUI: Profile tab.** **Save profile...** writes what you tick (GPU tuning,
   fan, each display) to a RadTune profile. **Load profile...** opens a RadTune
   profile or an Adrenalin XML and puts its GPU values into the Tuning and Fan
   tabs, where nothing is applied until **Apply now**; displays and other GPUs
@@ -49,8 +49,10 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 - **GUI: scheduling moved to its own Schedule tab.** It lists what the task
-  re-applies - GPU tuning and fan, and each display - instead of living under
-  the Tuning and Fan tabs. Those keep **Apply now**.
+  re-applies - GPU tuning, fan, and each display, each with its own box -
+  instead of living under the Tuning and Fan tabs. Those keep **Apply now**.
+  Tuning and fan can be scheduled separately (only the fan curve, or
+  everything but the fans).
 - **GUI: the Source selector on the Tuning tab is gone.** Profiles are loaded
   from the Profile tab into the form, so **Apply now** and **Create schedule**
   always work from the values on screen. A schedule created from the GUI
