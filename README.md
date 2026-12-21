@@ -120,13 +120,13 @@ RadTune.exe -monitor gpu=0
 
 ### 3. Load Tuning Profile from XML
 ```bash
-# Loads undervolt (ID 12), power limit (ID 3) and fan curve (ID 22) from an exported AMD profile
+# Loads voltage, power limit, core min/max clock, VRAM frequency and fan curve from an exported AMD profile
 RadTune.exe -load "C:\path\to\performance_profile.xml" [gpu=N]
 
 # Same, but leave the fan curve alone (e.g. another program manages your fans)
 RadTune.exe -load "C:\path\to\performance_profile.xml" fancurve=skip
 ```
-Adrenalin writes a fan curve into **every** export, even when you never enabled manual fan control, so `-load` applies it unless you pass `fancurve=skip`. Any other setting in the profile (core clocks, VRAM, …) is not applied yet; RadTune lists those feature IDs on an `[i] Not applied by -load` line.
+Adrenalin writes a fan curve into **every** export, even when you never enabled manual fan control, so `-load` applies it unless you pass `fancurve=skip`. Core clocks are applied when the profile has them (a `0` means "never set" and is skipped), and the VRAM frequency only when VRAM tuning is enabled in the profile. Any other setting in the profile is not applied; RadTune lists those feature IDs on an `[i] Not applied by -load` line.
 
 ### 4. Automatic Scheduling (Task Scheduler)
 Register RadTune to re-apply your tuning automatically — no manual Task Scheduler clicking. The task is created with **highest privileges** (required by ADLX) for you.

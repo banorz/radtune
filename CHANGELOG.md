@@ -3,6 +3,18 @@
 All notable changes to RadTune are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **`-load` applies the core clocks and VRAM frequency of the profile** (follow-up
+  to #13). Core min / max come from FEATURE 26, VRAM max from FEATURE 5, and go
+  through the same range checks and read-back as `-set`. A clock of `0` means
+  "never set" and is skipped; the VRAM frequency is applied only when VRAM tuning
+  is enabled in the profile, otherwise `-load` says it was left alone. **An
+  existing `-load` schedule will now set these too.**
+- Not yet covered: the core *offset* of RX 9000 (RDNA4) profiles - no export
+  with a non-zero offset has been checked, so nothing is applied for it.
+
 ## [1.4.1] - 2026-12-04
 
 `-load` now applies the fan curve stored in an Adrenalin profile.
