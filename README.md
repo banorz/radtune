@@ -10,6 +10,7 @@ A lightweight command-line tool to tune AMD GPU parameters using the AMD ADLX SD
   - **VRAM**: Set Max Memory Frequency (MHz).
   - **Power**: Adjust Power Limit percentage.
   - **Fan**: Toggle Zero RPM mode.
+- **Display Color**: Per-display color temperature, brightness, contrast, saturation and hue (Adrenalin's "Custom Color").
 - **XML Profile Support**: Load and apply custom tuning profiles (`.xml`) exported from AMD Software: Adrenalin Edition, with mapping for undervolting, power limit and fan curve.
 - **Modern ADLX Integration**: Uses the latest ADLX SDK for compatibility with RDNA 2 (Navi 2x) and RDNA 3 (Navi 3x) architectures.
 
@@ -108,6 +109,25 @@ Every value is **read back after it is written**. If the driver accepted a value
 but applied a different one, RadTune says so (`requested -500 MHz, but the driver
 applied -400 MHz`) instead of reporting success. A typo or an invalid value in
 the command line makes RadTune refuse the whole command, so nothing is half-applied.
+
+### 2a. Display Color
+Color settings belong to a **display**, not to a GPU. List the displays first — the output shows each value as `key=value` with its valid range:
+```bash
+RadTune.exe -displays
+#  [0] MyMonitor   2560x1440 @ 144 Hz
+#      colortemp=6500 K      [4000 .. 10000] step 100
+#      brightness=0          [-100 .. 100]
+#      contrast=100          [0 .. 200]
+#      saturation=100        [0 .. 200]
+#      hue=0                 [-30 .. 30]
+
+# Warmer picture on display 0
+RadTune.exe -set display=0 colortemp=5500
+
+# Same values on every display
+RadTune.exe -set display=all colortemp=6500 brightness=0 contrast=100 saturation=100 hue=0
+```
+With more than one display connected, `display=N` or `display=all` is required — RadTune does not guess which screen you mean. Display keys can be mixed with GPU tuning in one `-set` (and therefore in one `-schedule`). As with every other setting, a value out of range or off the display's step is refused, and each write is read back.
 
 ### 2b. Live Telemetry
 Reads the *real* current values (the manual tuning above only exposes the

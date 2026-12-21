@@ -5,6 +5,8 @@
 #include "IGPUManualPowerTuning.h"
 #include "IGPUTuning.h"
 #include "IPerformanceMonitoring.h"
+#include "IDisplays.h"
+#include "IDisplaySettings.h"
 #include <iostream>
 #include <vector>
 #include <string>
@@ -272,6 +274,11 @@ struct TuningRequest {
     std::optional<int> coreMax, coreMin, voltage, vramMax, memTiming, powerLimit, zeroRPM;
     std::optional<int> fanMin, fanTarget, acoustic;
     std::optional<FanCurve> fanCurve;
+
+    bool Any() const {
+        return coreMax || coreMin || voltage || vramMax || memTiming || powerLimit || zeroRPM ||
+               fanMin || fanTarget || acoustic || fanCurve;
+    }
 };
 
 #include "ProfileParser.h"
@@ -777,6 +784,138 @@ ApplyResult LoadProfileOnGpu(IADLXGPUPtr gpu, IADLXGPUTuningServicesPtr tuningSe
 }
 
 
+// --- Display color -----------------------------------------------------------
+// Per-DISPLAY settings (ADLX IADLXDisplayCustomColor), not per-GPU: Adrenalin's
+// "Custom Color" sliders. Requested in issue #1. Color depth and pixel format
+// are deliberately not here - a value the cable/monitor can't carry may blank
+// the screen, so they need their own safeguards.
+struct ColorRequest {
+    std::optional<int> temperature, brightness, contrast, saturation, hue;
+    bool Any() const { return temperature || brightness || contrast || saturation || hue; }
+};
+
+// One row per slider. The macro wires the four ADLX calls of the SAME setting
+// together, so a getter can never be paired with another setting's setter.
+struct ColorControl {
+    const char* key;     // -set key, also what -displays prints
+    const char* label;
+    const char* unit;
+    std::optional<int> ColorRequest::*value;
+    ADLX_RESULT (ADLX_STD_CALL IADLXDisplayCustomColor::*isSupported)(adlx_bool*);
+    ADLX_RESULT (ADLX_STD_CALL IADLXDisplayCustomColor::*getRange)(ADLX_IntRange*);
+    ADLX_RESULT (ADLX_STD_CALL IADLXDisplayCustomColor::*get)(adlx_int*);
+    ADLX_RESULT (ADLX_STD_CALL IADLXDisplayCustomColor::*set)(adlx_int);
+};
+#define RADTUNE_COLOR(KEY, LABEL, UNIT, FIELD, NAME)                                        \
+    { KEY, LABEL, UNIT, &ColorRequest::FIELD,                                               \
+      &IADLXDisplayCustomColor::Is##NAME##Supported, &IADLXDisplayCustomColor::Get##NAME##Range, \
+      &IADLXDisplayCustomColor::Get##NAME, &IADLXDisplayCustomColor::Set##NAME }
+const ColorControl kColorControls[] = {
+    RADTUNE_COLOR("colortemp",  "Color temperature", " K", temperature, Temperature),
+    RADTUNE_COLOR("brightness", "Brightness",        "",   brightness,  Brightness),
+    RADTUNE_COLOR("contrast",   "Contrast",          "",   contrast,    Contrast),
+    RADTUNE_COLOR("saturation", "Saturation",        "",   saturation,  Saturation),
+    RADTUNE_COLOR("hue",        "Hue",               "",   hue,         Hue),
+};
+#undef RADTUNE_COLOR
+
+// The connected displays. False when the driver exposes no display services.
+bool GetDisplays(IADLXSystem* systemServices, IADLXDisplayServicesPtr& services,
+                 IADLXDisplayListPtr& displays) {
+    return systemServices && ADLX_SUCCEEDED(systemServices->GetDisplaysServices(&services)) &&
+           services && ADLX_SUCCEEDED(services->GetDisplays(&displays)) && displays;
+}
+
+std::string DisplayTitle(IADLXDisplayPtr display, adlx_uint index) {
+    const char* name = nullptr;
+    display->Name(&name);
+    return "[" + std::to_string(index) + "] " + (name ? name : "Unknown display");
+}
+
+// -displays: every display with its current color values and ranges. Read-only.
+// Each value is printed as key=value, i.e. exactly what -set takes.
+void ShowDisplays(IADLXDisplayServicesPtr services, IADLXDisplayListPtr displays) {
+    std::cout << "\n\033[1;36m[#] Displays\033[0m" << std::endl;
+    std::cout << "--------------------------------------------------------" << std::endl;
+    if (displays->Size() == 0) std::cout << " No display found." << std::endl;
+    for (adlx_uint i = 0; i < displays->Size(); ++i) {
+        IADLXDisplayPtr display;
+        if (ADLX_FAILED(displays->At(i, &display)) || !display) continue;
+        adlx_int w = 0, h = 0;
+        adlx_double hz = 0;
+        display->NativeResolution(&w, &h);
+        display->RefreshRate(&hz);
+        std::cout << " " << DisplayTitle(display, i) << "   " << w << "x" << h << " @ "
+                  << (int)(hz + 0.5) << " Hz" << std::endl;
+
+        IADLXDisplayCustomColorPtr color;
+        if (ADLX_FAILED(services->GetCustomColor(display, &color)) || !color) {
+            std::cout << "     Color control is not available on this display." << std::endl;
+            continue;
+        }
+        for (const ColorControl& c : kColorControls) {
+            adlx_bool supported = false;
+            adlx_int value = 0;
+            ADLX_IntRange range{};
+            if (ADLX_FAILED((color->*c.isSupported)(&supported)) || !supported ||
+                ADLX_FAILED((color->*c.get)(&value)) || ADLX_FAILED((color->*c.getRange)(&range))) {
+                std::cout << "     " << std::left << std::setw(22) << (std::string(c.key) + "=n/a")
+                          << "(not supported)" << std::endl;
+                continue;
+            }
+            std::cout << "     " << std::left << std::setw(22)
+                      << (std::string(c.key) + "=" + std::to_string(value) + c.unit)
+                      << RangeText(range);
+            if (range.step > 1) std::cout << " step " << range.step;
+            std::cout << std::endl;
+        }
+    }
+    std::cout << "--------------------------------------------------------" << std::endl;
+    std::cout << " Set with: RadTune -set display=N colortemp=6500 brightness=0 ..." << std::endl;
+}
+
+// Applies the requested color values to one display. Same contract as
+// ApplySettings: support flag and range are checked first (an off-step value is
+// rejected too, the driver would round it silently), every write is read back.
+ApplyResult ApplyDisplayColor(IADLXDisplayServicesPtr services, IADLXDisplayPtr display,
+                              adlx_uint index, const ColorRequest& q) {
+    ApplyResult r;
+    std::cout << "\n\033[1;33m[*] Applying display settings to " << DisplayTitle(display, index)
+              << "...\033[0m" << std::endl;
+
+    IADLXDisplayCustomColorPtr color;
+    if (ADLX_FAILED(services->GetCustomColor(display, &color)) || !color) {
+        ReportRejected(r, "Color control is not available on this display.");
+        return r;
+    }
+    for (const ColorControl& c : kColorControls) {
+        const std::optional<int>& want = q.*c.value;
+        if (!want) continue;
+        adlx_bool supported = false;
+        if (ADLX_FAILED((color->*c.isSupported)(&supported)) || !supported) {
+            ReportRejected(r, std::string(c.label) + " is not supported on this display.");
+            continue;
+        }
+        ADLX_IntRange range{};
+        if (ADLX_SUCCEEDED((color->*c.getRange)(&range))) {
+            if (*want < range.minValue || *want > range.maxValue) {
+                ReportRejected(r, std::string(c.label) + " " + std::to_string(*want) + c.unit +
+                                  " is out of range " + RangeText(range) + " for this display.");
+                continue;
+            }
+            if (range.step > 1 && (*want - range.minValue) % range.step != 0) {
+                ReportRejected(r, std::string(c.label) + " " + std::to_string(*want) + c.unit +
+                                  " is not a multiple of the display's step (" +
+                                  std::to_string(range.step) + ").");
+                continue;
+            }
+        }
+        ReportVerified(r, c.label, *want, WithUnit(c.unit), (color->*c.set)(*want),
+                       [&](adlx_int* v) { return (color->*c.get)(v); });
+    }
+    return r;
+}
+
 // Prints the GPU's current tuning as machine-readable key=value lines.
 // Consumed by RadTuneGUI's "Read from GPU" button.
 //
@@ -954,6 +1093,16 @@ int main(int argc, char* argv[]) {
                 std::cerr << "[!] GPU index " << targetGpu << " out of range." << std::endl;
                 exitCode = 1;
             }
+        } else if (cmd == "-displays") {
+            // Scoped so the display interfaces are released before Terminate().
+            IADLXDisplayServicesPtr displayServices;
+            IADLXDisplayListPtr displays;
+            if (GetDisplays(systemServices, displayServices, displays)) {
+                ShowDisplays(displayServices, displays);
+            } else {
+                std::cerr << "[!] Display services are not available." << std::endl;
+                exitCode = 1;
+            }
         } else if (cmd == "-gpus") {
             // Machine-readable GPU list for the GUI's device dropdown (-list is
             // formatted for humans).
@@ -1034,6 +1183,8 @@ int main(int argc, char* argv[]) {
         } else if (cmd == "-set" && argc > 2) {
             std::optional<int> targetGpu;
             TuningRequest q;
+            ColorRequest cq;                        // display=... colortemp=... (per display)
+            std::optional<std::string> displayArg;  // "N" or "all"
             bool argsOk = true;
 
             // Every numeric key goes through here: a value that isn't a whole
@@ -1080,28 +1231,111 @@ int main(int argc, char* argv[]) {
                                   << "temp:speed pairs, e.g. 40:20,55:35,70:55,85:80,95:100)." << std::endl;
                         argsOk = false;
                     }
+                } else if (arg.find("display=") == 0) {
+                    displayArg = arg.substr(8);
                 } else {
-                    // Used to be ignored silently, so a typo like "fanmn=" looked
-                    // like it had been applied.
-                    std::cerr << " [!] Unknown argument '" << arg << "'." << std::endl;
+                    bool known = false;
+                    for (const ColorControl& c : kColorControls) {
+                        const std::string prefix = std::string(c.key) + "=";
+                        if (arg.find(prefix) == 0) {
+                            parseInt(arg, prefix.size(), cq.*c.value);
+                            known = true;
+                            break;
+                        }
+                    }
+                    if (!known) {
+                        // Used to be ignored silently, so a typo like "fanmn=" looked
+                        // like it had been applied.
+                        std::cerr << " [!] Unknown argument '" << arg << "'." << std::endl;
+                        argsOk = false;
+                    }
+                }
+            }
+
+            // Which displays the color values go to. Resolved before anything is
+            // applied: with two monitors and no display=, guessing one would
+            // change the wrong screen.
+            IADLXDisplayServicesPtr displayServices;
+            IADLXDisplayListPtr displays;
+            std::vector<adlx_uint> targetDisplays;
+            if (argsOk && displayArg && !cq.Any()) {
+                std::cerr << " [!] display= needs at least one of colortemp=, brightness=, "
+                             "contrast=, saturation=, hue=." << std::endl;
+                argsOk = false;
+            } else if (argsOk && cq.Any()) {
+                if (!GetDisplays(systemServices, displayServices, displays)) {
+                    std::cerr << " [!] Display services are not available." << std::endl;
                     argsOk = false;
+                } else if (!displayArg) {
+                    if (displays->Size() == 1) {
+                        targetDisplays.push_back(0);
+                    } else {
+                        std::cerr << " [!] " << displays->Size() << " displays found - add display=N "
+                                     "or display=all (run RadTune -displays to list them)." << std::endl;
+                        argsOk = false;
+                    }
+                } else if (*displayArg == "all") {
+                    for (adlx_uint d = 0; d < displays->Size(); ++d) targetDisplays.push_back(d);
+                    if (targetDisplays.empty()) {
+                        std::cerr << " [!] No display found." << std::endl;
+                        argsOk = false;
+                    }
+                } else {
+                    int d = -1;
+                    try {
+                        size_t used = 0;
+                        d = std::stoi(*displayArg, &used);
+                        if (used != displayArg->size()) d = -1;
+                    } catch (...) { d = -1; }
+                    if (d >= 0 && d < (int)displays->Size()) {
+                        targetDisplays.push_back((adlx_uint)d);
+                    } else {
+                        std::cerr << " [!] Invalid display=" << *displayArg << " (expected 0.."
+                                  << (int)displays->Size() - 1 << " or all; see RadTune -displays)."
+                                  << std::endl;
+                        argsOk = false;
+                    }
                 }
             }
 
             const int gpuIdx = targetGpu.value_or(0);
+            // GPU tuning runs unless the command holds display settings only.
+            const bool gpuWork = q.Any() || !cq.Any();
             if (!argsOk) {
                 // Validate first, apply second: with a malformed command line the
                 // user's intent is unclear, so nothing is touched.
                 std::cerr << "[!] Nothing applied - fix the arguments above." << std::endl;
                 exitCode = 1;
-            } else if (gpuIdx >= 0 && gpuIdx < (int)gpus->Size()) {
-                IADLXGPUPtr gpu;
-                gpus->At(gpuIdx, &gpu);
-                if (ApplySettings(gpu, tuningServices, q).failed > 0)
-                    exitCode = 1;
-            } else {
+            } else if (gpuWork && (gpuIdx < 0 || gpuIdx >= (int)gpus->Size())) {
                 std::cerr << "[!] GPU index " << gpuIdx << " out of range." << std::endl;
                 exitCode = 1;
+            } else {
+                if (gpuWork) {
+                    IADLXGPUPtr gpu;
+                    gpus->At(gpuIdx, &gpu);
+                    if (ApplySettings(gpu, tuningServices, q).failed > 0)
+                        exitCode = 1;
+                }
+                ApplyResult dr;
+                for (adlx_uint d : targetDisplays) {
+                    IADLXDisplayPtr display;
+                    if (ADLX_FAILED(displays->At(d, &display)) || !display) {
+                        ReportRejected(dr, "Display " + std::to_string(d) + " could not be opened.");
+                        continue;
+                    }
+                    const ApplyResult one = ApplyDisplayColor(displayServices, display, d, cq);
+                    dr.applied += one.applied;
+                    dr.failed  += one.failed;
+                }
+                if (!targetDisplays.empty()) {
+                    if (dr.failed > 0)
+                        std::cerr << "\033[1;31m[!] " << dr.failed << " display setting(s) failed, "
+                                  << dr.applied << " applied.\033[0m" << std::endl;
+                    else
+                        std::cout << "\033[1;32m[+] Successfully applied " << dr.applied
+                                  << " display setting(s).\033[0m" << std::endl;
+                    if (dr.failed > 0) exitCode = 1;
+                }
             }
 
         } else {
@@ -1113,6 +1347,8 @@ int main(int argc, char* argv[]) {
             std::cout << "  RadTune -set [gpu=N] [core=MHz] [coremin=MHz] [volt=mV] [vram=MHz] [memtiming=default|fast|fast2|auto|level1|level2] [power=%]" << std::endl;
             std::cout << "               [zerorpm=0|1] [fanmin=RPM] [fantarget=RPM] [acoustic=MHz] [fancurve=T:S,T:S,...]" << std::endl;
             std::cout << "               (run -list to see which of these your GPU supports, and their ranges)" << std::endl;
+            std::cout << "  RadTune -displays             (displays, current color values and ranges)" << std::endl;
+            std::cout << "  RadTune -set display=N|all [colortemp=K] [brightness=N] [contrast=N] [saturation=N] [hue=N]" << std::endl;
             std::cout << "  RadTune -load profile.xml [gpu=N] [fancurve=skip]" << std::endl;
             std::cout << "  RadTune -schedule <logon|startup|daily=HH:MM> <-set ...|-load ...>" << std::endl;
             std::cout << "  RadTune -schedule status | remove" << std::endl;

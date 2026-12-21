@@ -3,6 +3,17 @@
 All notable changes to RadTune are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Display color settings** (#1). `-set display=N|all` with `colortemp=` (K),
+  `brightness=`, `contrast=`, `saturation=` and `hue=` sets Adrenalin's "Custom
+  Color" values per display; `-displays` lists the displays with their current
+  values and ranges. With more than one display connected `display=` is
+  required. Values are checked against the display's range and step and read
+  back after writing, like every other setting. Display keys can be combined
+  with GPU tuning in one `-set`, so `-schedule` restores them too.
+
 ## [1.5.0] - 2026-12-21
 
 `-load` now applies the core clocks and VRAM frequency of an Adrenalin profile.
