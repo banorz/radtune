@@ -17,6 +17,7 @@
 #include <functional>
 #include <io.h>
 #include <algorithm>
+#include <cstring>
 #include <cstdio>
 #include <conio.h>
 #ifndef NOMINMAX
@@ -1205,6 +1206,139 @@ ApplyResult ApplyDisplayColor(IADLXDisplayServicesPtr services, IADLXDisplayPtr 
 }
 
 // --- Display arguments shared by -set and -load ------------------------------
+// One command line can carry several GPUs, each with its own values:
+//   -set gpu=0 volt=-50 power=10 gpu=1 volt=-30
+// "gpu=" opens a group; the tuning keys after it belong to that GPU. This is what
+// lets ONE scheduled command cover every card. Keys written before the first
+// gpu= attach to it ("core=2500 gpu=1" keeps working), and with no gpu= at all
+// everything goes to GPU 0, as it always did.
+struct GpuGroup {
+    std::optional<int> index;            // unset = no gpu= written: GPU 0
+    TuningRequest q;
+};
+
+struct GpuArgs {
+    std::vector<GpuGroup> groups;
+    bool Any() const {
+        for (const GpuGroup& g : groups) if (g.q.Any()) return true;
+        return false;
+    }
+
+    // Takes arg if it is a GPU key and returns true; false = not ours.
+    // A bad value is reported and clears ok.
+    bool Consume(const std::string& arg, bool& ok) {
+        auto starts = [&](const char* p) { return arg.rfind(p, 0) == 0; };
+        auto current = [&]() -> TuningRequest& {
+            if (groups.empty()) groups.emplace_back();
+            return groups.back().q;
+        };
+        // A value that isn't a whole number is a bad argument (std::stoi on
+        // "abc" used to throw and kill the run with no message).
+        auto parseInt = [&](size_t keyLen, std::optional<int>& dst) {
+            const std::string v = arg.substr(keyLen);
+            try {
+                size_t used = 0;
+                const int n = std::stoi(v, &used);
+                if (used == v.size()) { dst = n; return; }
+            } catch (...) {}
+            std::cerr << " [!] Invalid value in '" << arg << "' (expected a whole number)." << std::endl;
+            ok = false;
+        };
+
+        if (starts("gpu=")) {
+            std::optional<int> n;
+            parseInt(4, n);
+            if (!(groups.size() == 1 && !groups[0].index)) groups.emplace_back();
+            groups.back().index = n.value_or(-1);
+            return true;
+        }
+        struct IntKey { const char* key; std::optional<int> TuningRequest::* dst; };
+        static const IntKey kInts[] = {
+            { "core=",      &TuningRequest::coreMax },   { "coremin=",   &TuningRequest::coreMin },
+            { "volt=",      &TuningRequest::voltage },   { "vram=",      &TuningRequest::vramMax },
+            { "power=",     &TuningRequest::powerLimit },{ "zerorpm=",   &TuningRequest::zeroRPM },
+            { "fanmin=",    &TuningRequest::fanMin },    { "fantarget=", &TuningRequest::fanTarget },
+            { "acoustic=",  &TuningRequest::acoustic },
+        };
+        for (const IntKey& k : kInts) {
+            if (!starts(k.key)) continue;
+            parseInt(std::strlen(k.key), current().*k.dst);
+            return true;
+        }
+        if (starts("memtiming=")) {
+            const int mt = ParseMemTiming(arg.substr(10));
+            if (mt >= 0) {
+                current().memTiming = mt;
+            } else {
+                std::cerr << " [!] Unknown memtiming value: " << arg.substr(10)
+                          << " (use default|fast|fast2|auto|level1|level2)" << std::endl;
+                ok = false;
+            }
+            return true;
+        }
+        if (starts("fancurve=")) {
+            FanCurve c;
+            if (ParseFanCurve(arg.substr(9), c)) {
+                current().fanCurve = c;
+            } else {
+                std::cerr << " [!] Invalid fancurve '" << arg.substr(9) << "' (expected "
+                          << "temp:speed pairs, e.g. 40:20,55:35,70:55,85:80,95:100)." << std::endl;
+                ok = false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    // With several groups, one that holds no settings is a mistake in the
+    // command (a lone "-set gpu=1" stays the harmless no-op it always was).
+    bool AllHaveSettings(size_t first) const {
+        bool good = true;
+        for (size_t i = first; i < groups.size(); ++i) {
+            if (groups[i].q.Any()) continue;
+            std::cerr << " [!] gpu=" << groups[i].index.value_or(0) << " has no settings after it." << std::endl;
+            good = false;
+        }
+        return good;
+    }
+};
+
+std::string GpuName(IADLXGPUListPtr gpus, int index) {
+    IADLXGPUPtr gpu;
+    const char* name = nullptr;
+    if (ADLX_SUCCEEDED(gpus->At(index, &gpu)) && gpu) gpu->Name(&name);
+    return name ? name : "Unknown GPU";
+}
+
+// A GPU that is not there (an eGPU left at home) is reported and skipped; it is
+// not a reason to leave the other cards and the displays untouched.
+bool GpuPresent(IADLXGPUListPtr gpus, int index) {
+    if (index >= 0 && index < (int)gpus->Size()) return true;
+    std::cerr << "\n\033[1;31m[!] GPU " << index << " not found (" << gpus->Size()
+              << " GPU(s) present) - skipped.\033[0m" << std::endl;
+    return false;
+}
+
+// Applies every group to its GPU. Returns false if anything failed.
+bool RunGpuGroups(const GpuArgs& ga, IADLXGPUListPtr gpus, IADLXGPUTuningServicesPtr tuningServices) {
+    static const GpuGroup kDefault;   // no GPU key at all: GPU 0, nothing to apply
+    std::vector<const GpuGroup*> todo;
+    for (const GpuGroup& g : ga.groups) todo.push_back(&g);
+    if (todo.empty()) todo.push_back(&kDefault);
+
+    bool allOk = true;
+    for (const GpuGroup* g : todo) {
+        const int index = g->index.value_or(0);
+        if (!GpuPresent(gpus, index)) { allOk = false; continue; }
+        if (todo.size() > 1)
+            std::cout << "\n\033[1;33m[*] GPU " << index << ": " << GpuName(gpus, index) << "\033[0m" << std::endl;
+        IADLXGPUPtr gpu;
+        gpus->At(index, &gpu);
+        if (ApplySettings(gpu, tuningServices, g->q).failed > 0) allOk = false;
+    }
+    return allOk;
+}
+
 // One command line can carry several displays, each with its own values:
 //   -set core=-100 display=0 colortemp=5500 display=1 colortemp=6500 brightness=5
 // "display=" opens a group; the display keys after it belong to that group. This
@@ -1659,23 +1793,36 @@ int main(int argc, char* argv[]) {
             }
         } else if (cmd == "-load" && argc > 2) {
             std::string path = argv[2];
-            int targetGpu = 0;
             bool loadFan = true, argsOk = true;
+            GpuArgs ga;       // first gpu= : the card the profile goes to; later ones: plain -set groups
             DisplayArgs da;   // a profile holds no display settings; they can ride along as display= groups
             for (int i = 3; i < argc; ++i) {
                 const std::string a = argv[i];
-                if (a.rfind("gpu=", 0) == 0) {
-                    try { targetGpu = std::stoi(a.substr(4)); }
-                    catch (...) { std::cerr << "[!] Invalid " << a << std::endl; argsOk = false; }
-                } else if (a == "fancurve=skip") {
+                if (a == "fancurve=skip") {
                     loadFan = false;
+                } else if (ga.Consume(a, argsOk)) {
+                    // gpu= or a tuning key (see GpuArgs)
                 } else if (da.Consume(a, argsOk)) {
                     // a display key (see DisplayArgs)
                 } else {
                     std::cerr << "[!] Unknown -load option: " << a
-                              << " (expected gpu=N, fancurve=skip or display=... settings)" << std::endl;
+                              << " (expected gpu=N, fancurve=skip, gpu=N settings or display=... settings)" << std::endl;
                     argsOk = false;
                 }
+            }
+            // The profile itself sets the first GPU, so values typed for that
+            // card would fight with it; they are only taken for OTHER cards.
+            int targetGpu = 0;
+            GpuArgs extra;
+            if (!ga.groups.empty()) {
+                if (ga.groups[0].q.Any()) {
+                    std::cerr << " [!] After -load, tuning values need a gpu= of their own; the first gpu= names "
+                              << "the card the profile goes to (e.g. -load p.xml gpu=0 gpu=1 volt=-50)." << std::endl;
+                    argsOk = false;
+                }
+                targetGpu = ga.groups[0].index.value_or(0);
+                extra.groups.assign(ga.groups.begin() + 1, ga.groups.end());
+                if (!ga.AllHaveSettings(1)) argsOk = false;
             }
             IADLXDisplayServicesPtr displayServices;
             IADLXDisplayListPtr displays;
@@ -1686,65 +1833,29 @@ int main(int argc, char* argv[]) {
             if (!argsOk) {
                 std::cerr << "[!] Nothing applied - fix the arguments above." << std::endl;
                 exitCode = 1;
-            } else if (targetGpu >= 0 && targetGpu < (int)gpus->Size()) {
-                IADLXGPUPtr gpu;
-                gpus->At(targetGpu, &gpu);
-                if (LoadProfileOnGpu(gpu, tuningServices, path, loadFan).failed > 0) exitCode = 1;
-                if (!RunDisplayJobs(displayServices, displays, jobs, da.confirm)) exitCode = 1;
             } else {
-                std::cerr << "[!] GPU index " << targetGpu << " out of range." << std::endl;
-                exitCode = 1;
+                if (GpuPresent(gpus, targetGpu)) {
+                    if (!extra.groups.empty())
+                        std::cout << "\n\033[1;33m[*] GPU " << targetGpu << ": " << GpuName(gpus, targetGpu)
+                                  << "\033[0m" << std::endl;
+                    IADLXGPUPtr gpu;
+                    gpus->At(targetGpu, &gpu);
+                    if (LoadProfileOnGpu(gpu, tuningServices, path, loadFan).failed > 0) exitCode = 1;
+                } else {
+                    exitCode = 1;
+                }
+                if (!extra.groups.empty() && !RunGpuGroups(extra, gpus, tuningServices)) exitCode = 1;
+                if (!RunDisplayJobs(displayServices, displays, jobs, da.confirm)) exitCode = 1;
             }
         } else if (cmd == "-set" && argc > 2) {
-            std::optional<int> targetGpu;
-            TuningRequest q;
+            GpuArgs ga;                             // gpu=N core=... groups
             DisplayArgs da;                         // display=... colortemp=... groups
             bool argsOk = true;
 
-            // Every numeric key goes through here: a value that isn't a whole
-            // number is a bad argument (std::stoi on "abc" used to throw and kill
-            // the run with no message).
-            auto parseInt = [&](const std::string& arg, size_t keyLen, std::optional<int>& dst) {
-                const std::string v = arg.substr(keyLen);
-                try {
-                    size_t used = 0;
-                    const int n = std::stoi(v, &used);
-                    if (used == v.size()) { dst = n; return; }
-                } catch (...) {}
-                std::cerr << " [!] Invalid value in '" << arg << "' (expected a whole number)." << std::endl;
-                argsOk = false;
-            };
-
             for (int i = 2; i < argc; ++i) {
                 const std::string arg = argv[i];
-                if      (arg.find("gpu=") == 0)       parseInt(arg, 4, targetGpu);
-                else if (arg.find("core=") == 0)      parseInt(arg, 5, q.coreMax);
-                else if (arg.find("coremin=") == 0)   parseInt(arg, 8, q.coreMin);
-                else if (arg.find("volt=") == 0)      parseInt(arg, 5, q.voltage);
-                else if (arg.find("vram=") == 0)      parseInt(arg, 5, q.vramMax);
-                else if (arg.find("power=") == 0)     parseInt(arg, 6, q.powerLimit);
-                else if (arg.find("zerorpm=") == 0)   parseInt(arg, 8, q.zeroRPM);
-                else if (arg.find("fanmin=") == 0)    parseInt(arg, 7, q.fanMin);
-                else if (arg.find("fantarget=") == 0) parseInt(arg, 10, q.fanTarget);
-                else if (arg.find("acoustic=") == 0)  parseInt(arg, 9, q.acoustic);
-                else if (arg.find("memtiming=") == 0) {
-                    const int mt = ParseMemTiming(arg.substr(10));
-                    if (mt >= 0) {
-                        q.memTiming = mt;
-                    } else {
-                        std::cerr << " [!] Unknown memtiming value: " << arg.substr(10)
-                                  << " (use default|fast|fast2|auto|level1|level2)" << std::endl;
-                        argsOk = false;
-                    }
-                } else if (arg.find("fancurve=") == 0) {
-                    FanCurve c;
-                    if (ParseFanCurve(arg.substr(9), c)) {
-                        q.fanCurve = c;
-                    } else {
-                        std::cerr << " [!] Invalid fancurve '" << arg.substr(9) << "' (expected "
-                                  << "temp:speed pairs, e.g. 40:20,55:35,70:55,85:80,95:100)." << std::endl;
-                        argsOk = false;
-                    }
+                if (ga.Consume(arg, argsOk)) {
+                    // gpu= or a tuning key (see GpuArgs)
                 } else if (da.Consume(arg, argsOk)) {
                     // a display key (see DisplayArgs)
                 } else {
@@ -1754,6 +1865,7 @@ int main(int argc, char* argv[]) {
                     argsOk = false;
                 }
             }
+            if (ga.groups.size() > 1 && !ga.AllHaveSettings(0)) argsOk = false;
 
             // Which display each group goes to - settled before anything is applied.
             IADLXDisplayServicesPtr displayServices;
@@ -1762,24 +1874,15 @@ int main(int argc, char* argv[]) {
             if (argsOk && !ResolveDisplayJobs(da, systemServices, displayServices, displays, jobs))
                 argsOk = false;
 
-            const int gpuIdx = targetGpu.value_or(0);
             // GPU tuning runs unless the command holds display settings only.
-            const bool gpuWork = q.Any() || !da.Any();
+            const bool gpuWork = ga.Any() || !da.Any();
             if (!argsOk) {
                 // Validate first, apply second: with a malformed command line the
                 // user's intent is unclear, so nothing is touched.
                 std::cerr << "[!] Nothing applied - fix the arguments above." << std::endl;
                 exitCode = 1;
-            } else if (gpuWork && (gpuIdx < 0 || gpuIdx >= (int)gpus->Size())) {
-                std::cerr << "[!] GPU index " << gpuIdx << " out of range." << std::endl;
-                exitCode = 1;
             } else {
-                if (gpuWork) {
-                    IADLXGPUPtr gpu;
-                    gpus->At(gpuIdx, &gpu);
-                    if (ApplySettings(gpu, tuningServices, q).failed > 0)
-                        exitCode = 1;
-                }
+                if (gpuWork && !RunGpuGroups(ga, gpus, tuningServices)) exitCode = 1;
                 if (!RunDisplayJobs(displayServices, displays, jobs, da.confirm)) exitCode = 1;
             }
 
@@ -1791,12 +1894,13 @@ int main(int argc, char* argv[]) {
             std::cout << "  RadTune -monitor [gpu=N] [watch=ms]   (live telemetry; watch= streams samples)" << std::endl;
             std::cout << "  RadTune -set [gpu=N] [core=MHz] [coremin=MHz] [volt=mV] [vram=MHz] [memtiming=default|fast|fast2|auto|level1|level2] [power=%]" << std::endl;
             std::cout << "               [zerorpm=0|1] [fanmin=RPM] [fantarget=RPM] [acoustic=MHz] [fancurve=T:S,T:S,...]" << std::endl;
-            std::cout << "               (run -list to see which of these your GPU supports, and their ranges)" << std::endl;
+            std::cout << "               (run -list to see which of these your GPU supports, and their ranges;" << std::endl;
+            std::cout << "                repeat gpu=N ... for more GPUs)" << std::endl;
             std::cout << "  RadTune -displays             (displays, current color values and ranges)" << std::endl;
             std::cout << "  RadTune -set display=N|NAME|all [colortemp=K] [brightness=N] [contrast=N] [saturation=N] [hue=N]" << std::endl;
             std::cout << "               [colordepth=6|8|10|12|14|16] [pixelformat=rgb|rgb-limited|ycbcr444|ycbcr422|ycbcr420] [confirm=0]" << std::endl;
             std::cout << "               (repeat display=... for more displays; also accepted after -load <xml>)" << std::endl;
-            std::cout << "  RadTune -load profile.xml [gpu=N] [fancurve=skip]" << std::endl;
+            std::cout << "  RadTune -load profile.xml [gpu=N] [fancurve=skip] [gpu=M settings for other GPUs...]" << std::endl;
             std::cout << "  RadTune -schedule <logon|startup|daily=HH:MM> <-set ...|-load ...>" << std::endl;
             std::cout << "  RadTune -schedule status | remove" << std::endl;
             exitCode = 1;   // unknown verb

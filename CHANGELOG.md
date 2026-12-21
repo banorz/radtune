@@ -27,11 +27,20 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 - **GUI: Display tab** - per-monitor sliders, color depth and pixel format, with
   a keep-or-revert countdown after a signal change.
 - `-getdisplay [display=N|all]`: machine-readable display values for the GUI.
+- **Several GPUs in one command.** `gpu=` opens a group, so
+  `-set gpu=0 volt=-50 gpu=1 volt=-30` tunes each card with its own values and
+  one scheduled task covers them all. After `-load`, the first `gpu=` is the
+  card the profile goes to and later `gpu=N` groups carry plain values for the
+  other cards. The GUI's Schedule tab lists every GPU. Not yet run on a
+  machine with two AMD GPUs.
 
 ### Changed
 - **GUI: scheduling moved to its own Schedule tab.** It lists what the task
   re-applies - GPU tuning and fan, and each display - instead of living under
   the Tuning and Fan tabs. Those keep **Apply now**.
+- A `gpu=` index that is not present is now reported and skipped instead of
+  stopping the whole command, so display settings (and other GPUs) in the same
+  command are still applied. The exit code is still 1.
 
 ## [1.5.0] - 2026-12-21
 

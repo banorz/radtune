@@ -72,7 +72,7 @@ presets your card actually supports, so you don't have to guess values:
 You can combine multiple parameters in a single command.
 ```bash
 # Available parameters:
-# gpu=       (Index of the GPU, default 0)
+# gpu=       (Index of the GPU, default 0; repeat it to tune several GPUs - see below)
 # core=      (Max GPU clock in MHz - an OFFSET on RX 9000 / RDNA4, absolute on RX 6000/7000)
 # coremin=   (Min GPU Frequency in MHz - not available on RX 9000 / RDNA4)
 # volt=      (GPU voltage in mV - an OFFSET on RDNA4 (negative = undervolt), absolute on RDNA2/3)
@@ -109,6 +109,12 @@ Every value is **read back after it is written**. If the driver accepted a value
 but applied a different one, RadTune says so (`requested -500 MHz, but the driver
 applied -400 MHz`) instead of reporting success. A typo or an invalid value in
 the command line makes RadTune refuse the whole command, so nothing is half-applied.
+
+**More than one GPU.** `gpu=` opens a group and the tuning values after it belong to that card, so one command (and therefore one scheduled task) covers them all:
+```bash
+RadTune.exe -set gpu=0 volt=-50 power=10 gpu=1 volt=-30 fancurve=30:20,50:35,62:50,74:70,83:100
+```
+A GPU that is not there when the command runs (an eGPU left unplugged) is reported and skipped; the other cards and any display settings are still applied (exit code 1).
 
 ### 2a. Display Color
 Color settings belong to a **display**, not to a GPU. List the displays first — the output shows each value as `key=value` with its valid range:
@@ -172,6 +178,9 @@ RadTune.exe -load "C:\path\to\performance_profile.xml" [gpu=N]
 
 # Same, but leave the fan curve alone (e.g. another program manages your fans)
 RadTune.exe -load "C:\path\to\performance_profile.xml" fancurve=skip
+
+# Profile on GPU 0, plain values on GPU 1 (the first gpu= is the card the profile goes to)
+RadTune.exe -load "C:\path\to\performance_profile.xml" gpu=0 gpu=1 volt=-30 power=10
 ```
 Adrenalin writes a fan curve into **every** export, even when you never enabled manual fan control, so `-load` applies it unless you pass `fancurve=skip`. Core clocks are applied when the profile has them (a `0` means "never set" and is skipped), and the VRAM frequency only when VRAM tuning is enabled in the profile. Any other setting in the profile is not applied; RadTune lists those feature IDs on an `[i] Not applied by -load` line.
 
@@ -205,7 +214,7 @@ Prefer not to type commands? `RadTuneGUI.exe` is a small native frontend for the
 - Five tabs: **Tuning** (clocks, voltage, VRAM, power), **Fan** (Zero RPM and the fan curve — plus min/target speed and acoustic limit on cards that have them), **Display** (per-monitor color sliders, color depth and pixel format), **Schedule** and **Live**.
 - **Apply now** sits under both Tuning and Fan and always covers **both** pages.
 - The **Display** tab has its own **Apply to display**, which sends only what you changed. After a color depth or pixel format change it asks whether to keep it and goes back to the previous setting if you don't answer within 15 seconds.
-- The **Schedule** tab is the one place for the logon/startup/daily task. Tick what it should re-apply: **GPU tuning and fan** (the values on those two tabs) and any **display** — each ticked display gets back what it is set to when you press **Create schedule**, so different monitors keep different settings. There is one task; creating it again replaces it. **Show status** / **Remove schedule** manage it.
+- The **Schedule** tab is the one place for the logon/startup/daily task. Tick what it should re-apply: **GPU tuning and fan** (the values on those two tabs) and any **display** — each ticked display gets back what it is set to when you press **Create schedule**, so different monitors keep different settings. With more than one GPU there is a box per card: the one selected on the Tuning tab is scheduled with the values in the form, the others with what they are set to at that moment (so tune each card, then create the schedule once). There is one task; creating it again replaces it. **Show status** / **Remove schedule** manage it.
 - It **reads the card at startup** — the form shows the GPU's real values without pressing anything. **Read from GPU** re-reads on demand.
 - Fields your card doesn't support are **disabled** (e.g. Core min on RX 9000). The **GPU dropdown** lists your actual cards; the **VRAM mem timing** dropdown lists only the presets *your* card supports.
 - The fan curve is five points (temperature °C → fan speed %). Fill all ten boxes to change it, or clear them all to leave it as it is.

@@ -45,10 +45,11 @@ enum : int {
     IDC_TABS, IDC_REFRESH, IDC_LIVE,
     IDC_FANMIN, IDC_FANTARGET, IDC_ACOUSTIC,
     IDC_DISPLAY, IDC_DISP_READ, IDC_DISP_APPLY, IDC_DISP_DEPTH, IDC_DISP_FORMAT,
-    IDC_KEEP, IDC_REVERT, IDC_SCHED_GPU,
-    IDC_DISP_BAR,                    // display sliders: IDC_DISP_BAR + i
+    IDC_KEEP, IDC_REVERT,
+    IDC_DISP_BAR,                        // display sliders: IDC_DISP_BAR + i
     IDC_SCHED_DISP = IDC_DISP_BAR + 8,   // Schedule tab display boxes: IDC_SCHED_DISP + i
-    IDC_CURVE = IDC_SCHED_DISP + 8   // fan curve edits: IDC_CURVE + i (temperature), IDC_CURVE + 5 + i (speed)
+    IDC_SCHED_GPU = IDC_SCHED_DISP + 8,  // Schedule tab GPU boxes: IDC_SCHED_GPU + i
+    IDC_CURVE = IDC_SCHED_GPU + 8        // fan curve edits: IDC_CURVE + i (temperature), IDC_CURVE + 5 + i (speed)
 };
 
 constexpr int CURVE_POINTS = 5;   // ADLX manual fan curve: 5 (temperature, speed) points
@@ -111,18 +112,30 @@ std::wstring g_prevDepth, g_prevFormat, g_dispSentIndex;
 std::string g_dispDeferred;   // failed Apply output, shown once the signal is settled
 DWORD g_dispDeferredCode = 0;
 // ---- Schedule tab: what the scheduled task re-applies.
-// Displays are remembered by NAME: an index changes when a monitor is
-// unplugged, a name doesn't. Kept in the registry.
-constexpr int SCHED_ROWS = 6;
-HWND g_pageAuto, g_schedGpuBox, g_schedDispBox[SCHED_ROWS], g_autoStatus;
-std::vector<std::wstring> g_schedRows;   // display name shown on each visible row
-bool g_schedGpu = true;                  // include the Tuning + Fan values
+// One box per GPU and one per display. Displays are remembered by NAME (an
+// index changes when a monitor is unplugged, a name doesn't); GPUs by index
+// (twin cards share a name). Both are kept in the registry.
+constexpr int SCHED_ROWS = 6;        // display boxes
+constexpr int SCHED_GPU_ROWS = 4;    // GPU boxes
+constexpr int SCHED_GROUP_BASE = 258;   // height the page is laid out with before the rows are counted
+HWND g_pageAuto, g_schedGroup, g_schedGpuBox[SCHED_GPU_ROWS], g_schedDispLabel,
+     g_schedDispBox[SCHED_ROWS], g_autoStatus;
+int g_schedTop = 0, g_schedW = 0;        // top and width of the "re-applies" box
+struct MovedCtl { HWND h; int x, y; };
+std::vector<MovedCtl> g_whenCtls;        // everything under that box; slides with its height
+std::vector<std::wstring> g_gpuNames;    // GPUs, as -gpus listed them
+std::vector<int> g_schedGpuRows;         // GPU index shown on each visible GPU row
+std::vector<int> g_schedGpus;            // ticked GPUs
+std::vector<std::wstring> g_schedRows;   // display name shown on each visible display row
 std::vector<std::wstring> g_dispNames;   // connected displays, as last read
 bool g_dispNamesKnown = false;
 std::vector<std::wstring> g_dispSched;   // ticked displays
-// Create schedule first asks the CLI what every display holds right now; the
-// command waits here until that answer arrives (OnRunResult).
+// Create schedule builds its command in steps: the selected GPU's part comes
+// from the form, but every other ticked GPU and every ticked display has to be
+// asked what it holds right now. The command waits here meanwhile (OnRunResult).
 std::wstring g_schedPending;
+std::vector<int> g_schedGpuQueue;        // other ticked GPUs still to be read
+bool g_schedHasGpu = false;              // the pending command holds GPU settings
 
 // memtiming combo index -> RadTune token. Index 0 is always "Leave unchanged"
 // (empty token). The rest is filled from the card's OWN supported list, which
@@ -246,7 +259,9 @@ void SaveSettings() {
     std::wstring sched;
     for (const std::wstring& n : g_dispSched) sched += (sched.empty() ? L"" : L"|") + n;
     RegWrite(L"dispsched", sched);
-    RegWrite(L"schedgpu", g_schedGpu ? L"1" : L"0");
+    std::wstring gs;
+    for (int i : g_schedGpus) gs += (gs.empty() ? L"" : L"|") + std::to_wstring(i);
+    RegWrite(L"schedgpus", gs.empty() ? L"none" : gs);   // "none" = deliberately no GPU, not "never chosen"
 }
 
 void LoadSettings() {
@@ -265,8 +280,20 @@ void LoadSettings() {
         if (bar == std::wstring::npos) break;
         p = bar + 1;
     }
-    g_schedGpu = RegRead(L"schedgpu") != L"0";
-    SendMessageW(g_schedGpuBox, BM_SETCHECK, g_schedGpu ? BST_CHECKED : BST_UNCHECKED, 0);
+    g_schedGpus.clear();
+    const std::wstring gs = RegRead(L"schedgpus");
+    if (gs.empty()) {
+        // Never chosen: the card the form is about, as before there was a choice.
+        g_schedGpus.push_back(_wtoi(RegRead(L"gpu").c_str()));
+    } else if (gs != L"none") {
+        for (size_t p = 0; p <= gs.size();) {
+            const size_t bar = gs.find(L'|', p);
+            const std::wstring n = gs.substr(p, bar == std::wstring::npos ? std::wstring::npos : bar - p);
+            if (!n.empty()) g_schedGpus.push_back(_wtoi(n.c_str()));
+            if (bar == std::wstring::npos) break;
+            p = bar + 1;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -429,7 +456,7 @@ void ShowResultDialog(const std::string& acp, DWORD exitCode) {
 // window. Run it on a worker thread and post the captured output back so the UI
 // stays responsive.
 enum { RUN_SHOW = 1, RUN_READ = 2, RUN_GPUS = 3, RUN_DISP_READ = 4, RUN_DISP_APPLY = 5, RUN_DISP_REVERT = 6,
-       RUN_SCHED_DISP = 7 };
+       RUN_SCHED_DISP = 7, RUN_SCHED_GPU = 8 };
 constexpr UINT WM_APP_RESULT = WM_APP + 1;
 
 bool g_busy = false;
@@ -570,6 +597,41 @@ bool ParseGetOutput(const std::string& raw) {
     return got;
 }
 
+// Turns "-get" output into the settings part of a -set command: what that GPU
+// holds right now, written the way the form would send it. Empty when the card
+// reported nothing that can be set.
+std::wstring GpuValuesFromGet(const std::string& raw) {
+    const std::string clean = CleanOutput(raw);
+    std::vector<std::pair<std::string, std::wstring>> kv;
+    std::wstring mtSupported;
+    size_t pos = 0;
+    while (pos < clean.size()) {
+        size_t nl = clean.find("\r\n", pos);
+        std::string line = clean.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = (nl == std::string::npos) ? clean.size() : nl + 2;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = line.substr(0, eq);
+        const std::wstring v = Trim(AcpToWide(line.substr(eq + 1)));
+        if (key == "memtimingsupported") mtSupported = L"," + v + L",";
+        else kv.emplace_back(key, v);
+    }
+    std::wstring out;
+    for (const auto& [key, v] : kv) {
+        if (v.empty() || v.find(L' ') != std::wstring::npos) continue;
+        bool take = false;
+        for (const char* k : { "core", "coremin", "volt", "vram", "power", "zerorpm",
+                               "fanmin", "fantarget", "acoustic", "fancurve" })
+            if (key == k) take = true;
+        // A timing preset the card does not list would only be refused later.
+        if (key == "memtiming") take = mtSupported.find(L"," + v + L",") != std::wstring::npos;
+        if (take) out += L" " + AcpToWide(key) + L"=" + v;
+    }
+    return out;
+}
+
+void RefreshSchedList();   // defined below
+
 // Fills the GPU dropdown from "-gpus" output (gpu0=NAME lines). Returns the
 // number of GPUs found.
 int ParseGpusOutput(const std::string& raw) {
@@ -594,6 +656,8 @@ int ParseGpusOutput(const std::string& raw) {
     int sel = saved.empty() ? 0 : _wtoi(saved.c_str());
     if (sel < 0 || sel >= (int)names.size()) sel = 0;
     SetCombo(g_gpu, sel);
+    g_gpuNames = names;
+    RefreshSchedList();
     return (int)names.size();
 }
 
@@ -685,10 +749,46 @@ void FillSignalCombo(HWND combo, std::vector<std::wstring>& tokens, const std::w
     EnableWindow(combo, sel >= 0);
 }
 
-// Rebuilds the display boxes of the Schedule tab: one per connected display
-// name, plus any ticked display that is not connected right now (so it can
-// still be seen and unticked).
+// Rebuilds the boxes of the Schedule tab.
+// GPUs: one per card; with a single card it is the plain "GPU tuning and fan"
+// box. The card selected on the Tuning tab is scheduled with the values in the
+// form, any other with what it holds when the schedule is created.
+// Displays: one per connected display name. Something ticked that is not there
+// right now stays listed, so it can still be seen and unticked.
 void RefreshSchedList() {
+    const int sel = _wtoi(SelectedGpu().c_str());
+    g_schedGpuRows.clear();
+    if (g_gpuNames.empty()) g_schedGpuRows.push_back(sel);   // list not read yet
+    for (int i = 0; i < (int)g_gpuNames.size(); ++i) g_schedGpuRows.push_back(i);
+    if (!g_gpuNames.empty())
+        for (int i : g_schedGpus)
+            if (i >= (int)g_gpuNames.size()) g_schedGpuRows.push_back(i);
+    if (g_schedGpuRows.size() > SCHED_GPU_ROWS) g_schedGpuRows.resize(SCHED_GPU_ROWS);
+    const bool several = g_schedGpuRows.size() > 1;
+
+    int y = g_schedTop + 26;
+    for (int i = 0; i < SCHED_GPU_ROWS; ++i) {
+        HWND b = g_schedGpuBox[i];
+        if (i >= (int)g_schedGpuRows.size()) { ShowWindow(b, SW_HIDE); continue; }
+        const int g = g_schedGpuRows[i];
+        std::wstring label = L"GPU tuning and fan  (the values on the Tuning and Fan tabs)";
+        if (several) {
+            label = L"GPU " + std::to_wstring(g);
+            if (g >= (int)g_gpuNames.size()) label += L"  (not found)";
+            else label += L": " + g_gpuNames[g] + (g == sel ? L"  -  the values on the Tuning and Fan tabs"
+                                                            : L"  -  what it is set to now");
+        }
+        SetWindowTextW(b, label.c_str());
+        const bool on = std::find(g_schedGpus.begin(), g_schedGpus.end(), g) != g_schedGpus.end();
+        SendMessageW(b, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+        SetWindowPos(b, nullptr, LBLX, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        ShowWindow(b, SW_SHOW);
+        y += 26;
+    }
+    y += 8;
+    SetWindowPos(g_schedDispLabel, nullptr, LBLX, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    y += 26;
+
     g_schedRows.clear();
     std::vector<std::wstring> labels;
     for (const std::wstring& n : g_dispNames) {
@@ -710,17 +810,26 @@ void RefreshSchedList() {
             const bool on = std::find(g_dispSched.begin(), g_dispSched.end(), g_schedRows[i]) != g_dispSched.end();
             SendMessageW(b, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
             EnableWindow(b, TRUE);
-            ShowWindow(b, SW_SHOW);
         } else if (i == 0) {
             // Nothing to list: say why instead of leaving a hole.
             SetWindowTextW(b, g_dispNamesKnown ? L"No display found." : L"Reading the displays...");
             SendMessageW(b, BM_SETCHECK, BST_UNCHECKED, 0);
             EnableWindow(b, FALSE);
-            ShowWindow(b, SW_SHOW);
         } else {
             ShowWindow(b, SW_HIDE);
+            continue;
         }
+        SetWindowPos(b, nullptr, LBLX + 16, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        ShowWindow(b, SW_SHOW);
+        y += 26;
     }
+
+    // The box ends where its rows do, and the "When" group follows it.
+    const int groupH = y - g_schedTop + 6;
+    SetWindowPos(g_schedGroup, nullptr, 0, 0, g_schedW, groupH, SWP_NOMOVE | SWP_NOZORDER);
+    for (const MovedCtl& c : g_whenCtls)
+        SetWindowPos(c.h, nullptr, c.x, c.y + groupH - SCHED_GROUP_BASE, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    InvalidateRect(g_pageAuto, nullptr, TRUE);
 }
 
 // Fills the Display tab from "RadTune -getdisplay" output: displayN=NAME lines
@@ -795,6 +904,17 @@ bool ParseDisplayOutput(const std::string& raw) {
     FillSignalCombo(g_dispDepth,  g_depthTokens,  valid ? depthSup : L"",  g_depthCur,  DepthLabel);
     FillSignalCombo(g_dispFormat, g_formatTokens, valid ? formatSup : L"", g_formatCur, FormatLabel);
     return valid;
+}
+
+// A GPU box on the Schedule tab was clicked.
+void OnToggleSchedGpu(int row) {
+    if (row < 0 || row >= (int)g_schedGpuRows.size()) return;
+    const int g = g_schedGpuRows[row];
+    const bool on = SendMessageW(g_schedGpuBox[row], BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const auto it = std::find(g_schedGpus.begin(), g_schedGpus.end(), g);
+    if (on && it == g_schedGpus.end()) g_schedGpus.push_back(g);
+    if (!on && it != g_schedGpus.end()) g_schedGpus.erase(it);
+    SaveSettings();
 }
 
 // A display box on the Schedule tab was clicked.
@@ -989,12 +1109,13 @@ bool ConfirmKeepSignal(int seconds) {
 }
 
 void OnReadGpu();   // defined below; the -gpus result chains straight into it
+void ContinueSchedule();
 
 // Runs on the UI thread when a worker finishes (WM_APP_RESULT).
 void OnRunResult(int kind, const std::string& raw, DWORD exitCode) {
     bool chainRead = false;
     // What the Display tab does once this command is out of the way.
-    enum { AFTER_NONE, AFTER_READ_DISPLAY, AFTER_CONFIRM, AFTER_REVERT, AFTER_SCHEDULE } after = AFTER_NONE;
+    enum { AFTER_NONE, AFTER_READ_DISPLAY, AFTER_CONFIRM, AFTER_REVERT, AFTER_SCHEDULE, AFTER_SCHEDULE_NEXT } after = AFTER_NONE;
     // Reads are routine and their result is visible in the fields, so they only
     // interrupt with a dialog when they actually fail. Actions the user asked
     // for (apply / schedule) always report back.
@@ -1036,13 +1157,30 @@ void OnRunResult(int kind, const std::string& raw, DWORD exitCode) {
             else ShowResultDialog(raw, exitCode);
         }
         after = AFTER_READ_DISPLAY;   // show what the driver really holds now
+    } else if (kind == RUN_SCHED_GPU) {
+        // Another ticked GPU answered: its current values become its group.
+        const int g = g_schedGpuQueue.empty() ? 0 : g_schedGpuQueue.front();
+        const std::wstring values = exitCode == 0 ? GpuValuesFromGet(raw) : L"";
+        if (values.empty()) {
+            g_schedGpuQueue.clear();
+            SetStatus(L"Failed.");
+            if (exitCode != 0) ShowResultDialog(raw, exitCode);
+            else MessageBoxW(g_main, (L"GPU " + std::to_wstring(g) + L" reported no tuning values, so there is nothing "
+                                      L"to schedule for it. Untick it on the Schedule tab.").c_str(),
+                             L"RadTune", MB_OK | MB_ICONWARNING);
+        } else {
+            g_schedPending += L" gpu=" + std::to_wstring(g) + values;
+            g_schedHasGpu = true;
+            g_schedGpuQueue.erase(g_schedGpuQueue.begin());
+            after = AFTER_SCHEDULE_NEXT;
+        }
     } else if (kind == RUN_SCHED_DISP) {
         // The displays answered: finish the schedule that was waiting for them.
         std::wstring groups, missing;
         if (exitCode != 0 || !BuildDisplayGroups(raw, groups, missing)) {
             SetStatus(L"Failed.");
             ShowResultDialog(raw, exitCode != 0 ? exitCode : 1);
-        } else if (groups.empty() && !g_schedGpu) {
+        } else if (groups.empty() && !g_schedHasGpu) {
             SetStatus(L"");
             MessageBoxW(g_main, L"Nothing to schedule: none of the ticked displays is connected.",
                         L"RadTune", MB_OK | MB_ICONWARNING);
@@ -1067,6 +1205,7 @@ void OnRunResult(int kind, const std::string& raw, DWORD exitCode) {
     else if (after == AFTER_READ_DISPLAY) OnReadDisplay();
     else if (after == AFTER_REVERT) RevertSignal();
     else if (after == AFTER_SCHEDULE) StartRun(RUN_SHOW, g_schedPending);
+    else if (after == AFTER_SCHEDULE_NEXT) ContinueSchedule();
     else if (after == AFTER_CONFIRM && !ConfirmKeepSignal(15)) RevertSignal();
     else {
         if (after == AFTER_CONFIRM) SetStatus(L"Display signal kept.");
@@ -1082,22 +1221,33 @@ void OnApply() {
     StartRun(RUN_SHOW, payload);
 }
 
-// One task holds everything ticked on the Schedule tab: the Tuning + Fan
-// values as one -set / -load, followed by a display= group per ticked display.
+// One task holds everything ticked on the Schedule tab, as ONE command:
+//   -set gpu=0 <the form> gpu=1 <what GPU 1 holds> display=NAME <what it holds> ...
+// (or -load <profile> gpu=0 ... when the form's source is a profile).
 void OnSchedule() {
     if (g_busy) return;
+    const int sel = _wtoi(SelectedGpu().c_str());
+    bool selTicked = false;
+    std::vector<int> others;
+    std::wstring gone;
+    for (int g : g_schedGpus) {
+        if (g == sel) selTicked = true;
+        else if (g >= 0 && g < (int)g_gpuNames.size()) others.push_back(g);
+        else gone += (gone.empty() ? L"GPU " : L", GPU ") + std::to_wstring(g);
+    }
     const bool withDisplays = !g_dispSched.empty();
-    if (!g_schedGpu && !withDisplays) {
-        MessageBoxW(g_main, L"Nothing to schedule: tick \"GPU tuning and fan\" or at least one display.",
+    if (!selTicked && others.empty() && !withDisplays) {
+        MessageBoxW(g_main, L"Nothing to schedule: tick a GPU or at least one display.",
                     L"RadTune", MB_OK | MB_ICONWARNING);
         return;
     }
-    std::wstring payload = L"-set";   // displays only
-    if (g_schedGpu) {
+    std::wstring payload = L"-set";   // no values from the form
+    if (selTicked) {
         std::wstring err;
         payload = BuildPayload(err);
         if (payload.empty()) {
-            if (withDisplays) err += L"\r\n\r\nTo schedule the displays alone, untick \"GPU tuning and fan\".";
+            if (withDisplays || !others.empty())
+                err += L"\r\n\r\nTo leave this GPU out of the schedule, untick it on the Schedule tab.";
             MessageBoxW(g_main, err.c_str(), L"RadTune", MB_OK | MB_ICONWARNING);
             return;
         }
@@ -1111,12 +1261,24 @@ void OnSchedule() {
         }
         trigger += L"=" + t;
     }
-    const std::wstring cmd = L"-schedule " + trigger + L" " + payload;
-    if (!withDisplays) { StartRun(RUN_SHOW, cmd); return; }
-    // A display's part is what it is set to right now, so ask the CLI first;
-    // OnRunResult adds the groups and creates the task.
-    g_schedPending = cmd;
-    StartRun(RUN_SCHED_DISP, L"-getdisplay display=all");
+    if (!gone.empty())
+        MessageBoxW(g_main, (L"Not found right now, so left out of the schedule:\r\n\r\n" + gone).c_str(),
+                    L"RadTune", MB_OK | MB_ICONWARNING);
+    g_schedPending = L"-schedule " + trigger + L" " + payload;
+    g_schedHasGpu = selTicked;
+    g_schedGpuQueue = others;
+    ContinueSchedule();
+}
+
+// Next question to the CLI, or the schedule itself once nothing is left to ask.
+// OnRunResult appends each answer to g_schedPending.
+void ContinueSchedule() {
+    if (!g_schedGpuQueue.empty())
+        StartRun(RUN_SCHED_GPU, L"-get gpu=" + std::to_wstring(g_schedGpuQueue.front()));
+    else if (!g_dispSched.empty())
+        StartRun(RUN_SCHED_DISP, L"-getdisplay display=all");
+    else
+        StartRun(RUN_SHOW, g_schedPending);
 }
 
 void OnReadGpu() {
@@ -1314,13 +1476,18 @@ void BuildUi(HWND w) {
 
     // ---- Schedule page: the ONE scheduled task and everything it re-applies ----
     HWND au = g_pageAuto;
-    MkGroup(au, L" What the schedule re-applies ", M, gy, GW, 258);
+    // Rows are placed, and the box sized, by RefreshSchedList once the GPUs and
+    // displays are known; this is only the starting layout.
+    g_schedTop = gy;
+    g_schedW = GW;
+    g_schedGroup = MkGroup(au, L" What the schedule re-applies ", M, gy, GW, SCHED_GROUP_BASE);
     y = gy + 26;
-    g_schedGpuBox = Mk(L"BUTTON", L"GPU tuning and fan  (the values on the Tuning and Fan tabs)",
-                       WS_TABSTOP | BS_AUTOCHECKBOX, 0, LBLX, y, GW - 32, 22, au, IDC_SCHED_GPU, g_font);
+    for (int i = 0; i < SCHED_GPU_ROWS; ++i)
+        g_schedGpuBox[i] = Mk(L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX, 0,
+                              LBLX, y, GW - 32, 22, au, IDC_SCHED_GPU + i, g_font);
     y += 34;
-    Mk(L"STATIC", L"Displays - a ticked one gets back what it is set to when you press Create schedule:",
-       SS_LEFT, 0, LBLX, y, GW - 32, 20, au, -1, g_font);
+    g_schedDispLabel = Mk(L"STATIC", L"Displays - a ticked one gets back what it is set to when you press Create schedule:",
+                          SS_LEFT, 0, LBLX, y, GW - 32, 20, au, -1, g_font);
     y += 26;
     for (int i = 0; i < SCHED_ROWS; ++i) {
         g_schedDispBox[i] = Mk(L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX, 0,
@@ -1328,22 +1495,31 @@ void BuildUi(HWND w) {
         y += 26;
     }
 
-    const int wy = gy + 258 + 10;
-    MkGroup(au, L" When (Task Scheduler) ", M, wy, GW, 104);
+    // Everything below the box is remembered with its position, so that it can
+    // slide when the box grows or shrinks.
+    auto when = [&](HWND h) {
+        RECT r;
+        GetWindowRect(h, &r);
+        MapWindowPoints(nullptr, au, (POINT*)&r, 2);
+        g_whenCtls.push_back({ h, (int)r.left, (int)r.top });
+        return h;
+    };
+    const int wy = gy + SCHED_GROUP_BASE + 10;
+    when(MkGroup(au, L" When (Task Scheduler) ", M, wy, GW, 104));
     int ty = wy + 26;
-    MkLabel(au, L"Trigger", LBLX, ty + 4, 55);
-    g_trigger = MkCombo(au, IDC_TRIGGER, 92, ty, 110, { L"logon", L"startup", L"daily" });
-    MkLabel(au, L"Time (daily)", 224, ty + 4, 80);
-    g_time = MkEdit(au, IDC_TIME, 312, ty, 70);
+    when(MkLabel(au, L"Trigger", LBLX, ty + 4, 55));
+    g_trigger = when(MkCombo(au, IDC_TRIGGER, 92, ty, 110, { L"logon", L"startup", L"daily" }));
+    when(MkLabel(au, L"Time (daily)", 224, ty + 4, 80));
+    g_time = when(MkEdit(au, IDC_TIME, 312, ty, 70));
     SetWindowTextW(g_time, L"09:00");
     ty += 36;
-    MkButton(au, IDC_SCHEDULE, L"Create schedule", LBLX,       ty, 170, 28);
-    MkButton(au, IDC_STATUS,   L"Show status",     LBLX + 182, ty, 140, 28);
-    MkButton(au, IDC_REMOVE,   L"Remove schedule", LBLX + 330, ty, 170, 28);
-    g_autoStatus = Mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, M, wy + 104 + 12, GW, 20, au, -1, g_font);
-    Mk(L"STATIC", L"There is one RadTune task. Creating the schedule again replaces it with what is "
-                  L"ticked here. A display that is not connected when the task runs is skipped.",
-       SS_LEFT, 0, M, wy + 104 + 40, GW, 36, au, -1, g_font);
+    when(MkButton(au, IDC_SCHEDULE, L"Create schedule", LBLX,       ty, 170, 28));
+    when(MkButton(au, IDC_STATUS,   L"Show status",     LBLX + 182, ty, 140, 28));
+    when(MkButton(au, IDC_REMOVE,   L"Remove schedule", LBLX + 330, ty, 170, 28));
+    g_autoStatus = when(Mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, M, wy + 104 + 12, GW, 20, au, -1, g_font));
+    when(Mk(L"STATIC", L"There is one RadTune task. Creating the schedule again replaces it with what is "
+                       L"ticked here. A GPU or display that is not there when the task runs is skipped.",
+            SS_LEFT, 0, M, wy + 104 + 40, GW, 36, au, -1, g_font));
 
     // ---- Display page. Empty and disabled until -getdisplay answers (first
     // time the tab is opened): ranges and supported values are per display. ----
@@ -1546,6 +1722,10 @@ LRESULT CALLBACK WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             OnToggleSchedDisplay(LOWORD(wp) - IDC_SCHED_DISP);
             return 0;
         }
+        if (LOWORD(wp) >= IDC_SCHED_GPU && LOWORD(wp) < IDC_SCHED_GPU + SCHED_GPU_ROWS) {
+            OnToggleSchedGpu(LOWORD(wp) - IDC_SCHED_GPU);
+            return 0;
+        }
         switch (LOWORD(wp)) {
         case IDC_DISPLAY:
             // Another display: its ranges and supported values differ, re-read.
@@ -1553,15 +1733,12 @@ LRESULT CALLBACK WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case IDC_DISP_READ:  OnReadDisplay();  return 0;
         case IDC_DISP_APPLY: OnApplyDisplay(); return 0;
-        case IDC_SCHED_GPU:
-            g_schedGpu = SendMessageW(g_schedGpuBox, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            SaveSettings();
-            return 0;
         case IDC_SOURCE: if (HIWORD(wp) == CBN_SELCHANGE) UpdateSourceState(); return 0;
         case IDC_GPU:
             // Switching card: re-read its tuning, and re-point a running stream.
             if (HIWORD(wp) == CBN_SELCHANGE) {
                 if (g_liveProc) { StopLive(); StartLive(); }
+                RefreshSchedList();   // the Schedule tab says which card the form is about
                 OnReadGpu();
             }
             return 0;
