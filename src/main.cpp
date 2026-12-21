@@ -18,6 +18,7 @@
 #include <io.h>
 #include <algorithm>
 #include <cstring>
+#include <fstream>
 #include <cstdio>
 #include <conio.h>
 #ifndef NOMINMAX
@@ -728,39 +729,39 @@ ApplyResult ApplySettings(IADLXGPUPtr gpu, IADLXGPUTuningServicesPtr tuningServi
     return r;
 }
 
-ApplyResult LoadProfileOnGpu(IADLXGPUPtr gpu, IADLXGPUTuningServicesPtr tuningServices,
-                             const std::string& path, bool loadFan) {
+// What an Adrenalin XML profile asks for, as a request - nothing is applied
+// here. verbose narrates what was found (-load); -readprofile wants it silent.
+bool ProfileToRequest(const std::string& path, bool loadFan, TuningRequest& q, bool verbose) {
+    std::ostream quiet(nullptr);   // no buffer: discards everything
+    std::ostream& out = verbose ? std::cout : quiet;
+
     GPUProfile profile;
     if (!ProfileParser::Parse(path, profile)) {
         std::cerr << "[!] Error parsing XML profile: " << path << std::endl;
-        ApplyResult r;
-        r.failed = 1;   // a profile we cannot read is a failed run, not a no-op
-        return r;
+        return false;
     }
 
-    std::cout << "\033[1;33m[*] Loading Clean Profile (Custom Mapping): \033[0m" << path << std::endl;
-
-    TuningRequest q;
+    out << "\033[1;33m[*] Loading Clean Profile (Custom Mapping): \033[0m" << path << std::endl;
 
     if ((q.voltage = profile.StateValue(ProfileFeature::Voltage, 0)))
-        std::cout << " -> Found ID 12 (Undervolt): " << *q.voltage << std::endl;
+        out << " -> Found ID 12 (Undervolt): " << *q.voltage << std::endl;
 
     if ((q.powerLimit = profile.StateValue(ProfileFeature::PowerLimit, 0)))
-        std::cout << " -> Found ID 3 (Power Limit): " << *q.powerLimit << std::endl;
+        out << " -> Found ID 3 (Power Limit): " << *q.powerLimit << std::endl;
 
     // Core clocks (FEATURE 26) and VRAM max (FEATURE 5), reported missing in #13
     // once the fan curve loaded. Both go through ApplySettings like -set, so the
     // card's own range and the read-back decide. A 0 clock means "never set" and
     // is left alone; so is the VRAM value of a profile with VRAM tuning off.
     if ((q.coreMax = profile.CoreClock(ProfileFeature::CoreMaxState)))
-        std::cout << " -> Found ID 26 (Core max): " << *q.coreMax << std::endl;
+        out << " -> Found ID 26 (Core max): " << *q.coreMax << std::endl;
     if ((q.coreMin = profile.CoreClock(ProfileFeature::CoreMinState)))
-        std::cout << " -> Found ID 26 (Core min): " << *q.coreMin << std::endl;
+        out << " -> Found ID 26 (Core min): " << *q.coreMin << std::endl;
     if ((q.vramMax = profile.VramMax()))
-        std::cout << " -> Found ID 5 (VRAM max): " << *q.vramMax << std::endl;
+        out << " -> Found ID 5 (VRAM max): " << *q.vramMax << std::endl;
     else if (const auto stock = profile.StateValue(ProfileFeature::VramMax, 0))
-        std::cout << " [i] ID 5 (VRAM max): " << *stock
-                  << " left alone - VRAM tuning is off in this profile." << std::endl;
+        out << " [i] ID 5 (VRAM max): " << *stock
+            << " left alone - VRAM tuning is off in this profile." << std::endl;
 
     // Issue #13: the curve used to be silently dropped. Every export seen carries
     // FEATURE 22 - even a stock one, and no flag tells whether manual fan control
@@ -769,8 +770,8 @@ ApplyResult LoadProfileOnGpu(IADLXGPUPtr gpu, IADLXGPUTuningServicesPtr tuningSe
     // ApplyFanCurve exactly like -set fancurve=.
     const FanCurve curve = profile.FanCurvePoints();
     if (!curve.empty()) {
-        std::cout << " -> Found ID 22 (Fan curve): " << FanCurveText(curve)
-                  << (loadFan ? "" : "   (skipped: fancurve=skip)") << std::endl;
+        out << " -> Found ID 22 (Fan curve): " << FanCurveText(curve)
+            << (loadFan ? "" : "   (skipped: fancurve=skip)") << std::endl;
         if (loadFan) q.fanCurve = curve;
     }
 
@@ -785,8 +786,18 @@ ApplyResult LoadProfileOnGpu(IADLXGPUPtr gpu, IADLXGPUTuningServicesPtr tuningSe
         ignored += (ignored.empty() ? "" : ", ") + std::to_string(id);
     }
     if (!ignored.empty())
-        std::cout << " [i] Not applied by -load (unmapped profile feature IDs): " << ignored << std::endl;
+        out << " [i] Not applied by -load (unmapped profile feature IDs): " << ignored << std::endl;
+    return true;
+}
 
+ApplyResult LoadProfileOnGpu(IADLXGPUPtr gpu, IADLXGPUTuningServicesPtr tuningServices,
+                             const std::string& path, bool loadFan) {
+    TuningRequest q;
+    if (!ProfileToRequest(path, loadFan, q, true)) {
+        ApplyResult r;
+        r.failed = 1;   // a profile we cannot read is a failed run, not a no-op
+        return r;
+    }
     return ApplySettings(gpu, tuningServices, q);
 }
 
@@ -1529,6 +1540,183 @@ bool RunDisplayJobs(IADLXDisplayServicesPtr services, IADLXDisplayListPtr displa
     return dr.failed == 0 && !restored;
 }
 
+// --- Profile files -----------------------------------------------------------
+// A RadTune profile is a saved -set command: its arguments, one per line, "#"
+// for comments. So it can hold everything one command can - several GPUs and
+// several displays - and -load applies it through the very same code as -set.
+// The other kind of profile is the XML that Adrenalin exports (ProfileParser).
+enum class ProfileKind { Missing, Xml, RadTune };
+
+// Tells the two kinds apart by content, not by extension, and for a RadTune
+// profile returns its lines as arguments.
+ProfileKind ReadProfileFile(const std::string& path, std::vector<std::string>& args) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return ProfileKind::Missing;
+    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (data.compare(0, 2, "\xFF\xFE") == 0 || data.compare(0, 2, "\xFE\xFF") == 0)
+        return ProfileKind::Xml;                                   // UTF-16: never ours
+    if (data.compare(0, 3, "\xEF\xBB\xBF") == 0) data.erase(0, 3);   // UTF-8 BOM
+    const size_t first = data.find_first_not_of(" \t\r\n");
+    if (first != std::string::npos && data[first] == '<') return ProfileKind::Xml;
+
+    size_t pos = 0;
+    while (pos <= data.size()) {
+        const size_t nl = data.find('\n', pos);
+        std::string line = data.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = (nl == std::string::npos) ? data.size() + 1 : nl + 1;
+        const size_t a = line.find_first_not_of(" \t\r");
+        if (a == std::string::npos || line[a] == '#') continue;
+        const size_t b = line.find_last_not_of(" \t\r");
+        args.push_back(line.substr(a, b - a + 1));
+    }
+    return ProfileKind::RadTune;
+}
+
+// Sorts -set style arguments into GPU and display groups. False (with the
+// reason printed) on anything that is neither.
+bool ParseSetArgs(const std::vector<std::string>& args, GpuArgs& ga, DisplayArgs& da) {
+    bool ok = true;
+    for (const std::string& arg : args) {
+        if (ga.Consume(arg, ok)) {
+            // gpu= or a tuning key (see GpuArgs)
+        } else if (da.Consume(arg, ok)) {
+            // a display key (see DisplayArgs)
+        } else {
+            // Used to be ignored silently, so a typo like "fanmn=" looked
+            // like it had been applied.
+            std::cerr << " [!] Unknown argument '" << arg << "'." << std::endl;
+            ok = false;
+        }
+    }
+    if (ga.groups.size() > 1 && !ga.AllHaveSettings(0)) ok = false;
+    return ok;
+}
+
+// The groups written back as arguments, in the spelling -set accepts.
+std::vector<std::string> ProfileTokens(const GpuArgs& ga, const DisplayArgs& da) {
+    std::vector<std::string> out;
+    auto num = [&](const char* key, const std::optional<int>& v) {
+        if (v) out.push_back(std::string(key) + "=" + std::to_string(*v));
+    };
+    for (const GpuGroup& g : ga.groups) {
+        if (g.index) out.push_back("gpu=" + std::to_string(*g.index));
+        const TuningRequest& q = g.q;
+        num("core", q.coreMax); num("coremin", q.coreMin); num("volt", q.voltage); num("vram", q.vramMax);
+        if (q.memTiming)
+            out.push_back(std::string("memtiming=") + MemTimingName((ADLX_MEMORYTIMING_DESCRIPTION)*q.memTiming));
+        num("power", q.powerLimit); num("zerorpm", q.zeroRPM);
+        num("fanmin", q.fanMin); num("fantarget", q.fanTarget); num("acoustic", q.acoustic);
+        if (q.fanCurve) out.push_back("fancurve=" + FanCurveText(*q.fanCurve));
+    }
+    for (const DisplayGroup& d : da.groups) {
+        if (d.target) out.push_back("display=" + *d.target);
+        for (const ColorControl& c : kColorControls) num(c.key, d.q.*c.value);
+        if (d.q.colorDepth)
+            out.push_back(std::string("colordepth=") + ColorDepthName((ADLX_COLOR_DEPTH)*d.q.colorDepth));
+        if (d.q.pixelFormat)
+            out.push_back(std::string("pixelformat=") + PixelFormatName((ADLX_PIXEL_FORMAT)*d.q.pixelFormat));
+    }
+    return out;
+}
+
+// Handles "-saveprofile" and "-readprofile". Returns true if the verb was
+// consumed. Neither touches the GPU, so they run before ADLX is initialized
+// (and work on a machine without an AMD card).
+//   -saveprofile <file> [-set] <arguments>   writes the arguments as a profile
+//   -readprofile <file> [fancurve=skip]      prints what a profile of either
+//                                            kind asks for, one argument per
+//                                            line - which is itself a profile
+bool HandleProfileFileVerb(int argc, char* argv[], int& exitCode) {
+    const std::string verb = argc >= 2 ? argv[1] : "";
+    if (verb != "-saveprofile" && verb != "-readprofile") return false;
+    exitCode = 1;
+    if (argc < 3) {
+        std::cerr << "Usage:\n"
+                  << "  RadTune -saveprofile <file> [-set] <same arguments as -set>\n"
+                  << "  RadTune -readprofile <file> [fancurve=skip]" << std::endl;
+        return true;
+    }
+    const std::string path = argv[2];
+
+    if (verb == "-readprofile") {
+        bool skipFan = false, optsOk = true;
+        for (int i = 3; i < argc; ++i) {
+            if (std::string(argv[i]) == "fancurve=skip") skipFan = true;
+            else { std::cerr << "[!] Unknown -readprofile option: " << argv[i] << std::endl; optsOk = false; }
+        }
+        if (!optsOk) return true;
+
+        GpuArgs ga;
+        DisplayArgs da;
+        std::vector<std::string> args;
+        switch (ReadProfileFile(path, args)) {
+        case ProfileKind::Missing:
+            std::cerr << "[!] Cannot open profile: " << path << std::endl;
+            return true;
+        case ProfileKind::Xml:
+            ga.groups.emplace_back();   // no gpu=: a profile is exported from one card, for whichever is chosen
+            if (!ProfileToRequest(path, !skipFan, ga.groups.back().q, false)) return true;
+            break;
+        case ProfileKind::RadTune:
+            if (!ParseSetArgs(args, ga, da)) {
+                std::cerr << "[!] Not a valid RadTune profile: " << path << std::endl;
+                return true;
+            }
+            if (skipFan) for (GpuGroup& g : ga.groups) g.q.fanCurve.reset();
+            break;
+        }
+        for (const std::string& t : ProfileTokens(ga, da)) std::cout << t << "\n";
+        std::cout.flush();
+        exitCode = 0;
+        return true;
+    }
+
+    // -saveprofile
+    std::vector<std::string> args;
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (i == 3 && a == "-set") continue;   // "-saveprofile f -set ..." mirrors "-schedule t -set ..."
+        if (a == "confirm=0" || a == "confirm=1") continue;   // how to apply, not what
+        args.push_back(a);
+    }
+    GpuArgs ga;
+    DisplayArgs da;
+    bool ok = ParseSetArgs(args, ga, da);
+    for (const DisplayGroup& d : da.groups) {
+        if (d.q.Any()) continue;
+        std::cerr << " [!] display=" << d.target.value_or("") << " has no settings after it." << std::endl;
+        ok = false;
+    }
+    const std::vector<std::string> tokens = ProfileTokens(ga, da);
+    if (ok && !ga.Any() && !da.Any()) {
+        std::cerr << " [!] Nothing to save: no settings given." << std::endl;
+        ok = false;
+    }
+    if (!ok) {
+        std::cerr << "[!] Profile not saved - fix the arguments above." << std::endl;
+        return true;
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        std::cerr << "[!] Cannot write profile: " << path << std::endl;
+        return true;
+    }
+    out << "# RadTune profile - the arguments of \"RadTune -set\", one per line.\r\n"
+        << "# Apply it with:  RadTune -load \"" << path << "\"\r\n";
+    for (const std::string& t : tokens) {
+        if (t.rfind("gpu=", 0) == 0 || t.rfind("display=", 0) == 0) out << "\r\n";
+        out << t << "\r\n";
+    }
+    out.close();
+    if (!out) {
+        std::cerr << "[!] Cannot write profile: " << path << std::endl;
+        return true;
+    }
+    std::cout << "\033[1;32m[+] Profile saved: \033[0m" << path << " (" << tokens.size() << " line(s))" << std::endl;
+    exitCode = 0;
+    return true;
+}
+
 // Prints the GPU's current tuning as machine-readable key=value lines.
 // Consumed by RadTuneGUI's "Read from GPU" button.
 //
@@ -1665,6 +1853,10 @@ int main(int argc, char* argv[]) {
     int scheduleExit = 0;
     if (HandleScheduleVerb(argc, argv, scheduleExit))
         return scheduleExit;
+    // Saving and reading profile files does not need it either.
+    int profileExit = 0;
+    if (HandleProfileFileVerb(argc, argv, profileExit))
+        return profileExit;
 
     ADLX_RESULT res = g_ADLX.Initialize();
     if (ADLX_FAILED(res)) {
@@ -1686,6 +1878,36 @@ int main(int argc, char* argv[]) {
 
     if (argc > 1) {
         std::string cmd = argv[1];
+
+        // The -set command, also what -load runs for a RadTune profile.
+        // skipFan drops every fan curve first (-load ... fancurve=skip).
+        auto runSet = [&](const std::vector<std::string>& args, bool skipFan) -> int {
+            GpuArgs ga;                             // gpu=N core=... groups
+            DisplayArgs da;                         // display=... colortemp=... groups
+            bool argsOk = ParseSetArgs(args, ga, da);
+            if (skipFan) for (GpuGroup& g : ga.groups) g.q.fanCurve.reset();
+
+            // Which display each group goes to - settled before anything is applied.
+            IADLXDisplayServicesPtr displayServices;
+            IADLXDisplayListPtr displays;
+            std::vector<DisplayJob> jobs;
+            if (argsOk && !ResolveDisplayJobs(da, systemServices, displayServices, displays, jobs))
+                argsOk = false;
+
+            if (!argsOk) {
+                // Validate first, apply second: with a malformed command line the
+                // user's intent is unclear, so nothing is touched.
+                std::cerr << "[!] Nothing applied - fix the arguments above." << std::endl;
+                return 1;
+            }
+            int code = 0;
+            // GPU tuning runs unless the command holds display settings only.
+            const bool gpuWork = ga.Any() || !da.Any();
+            if (gpuWork && !RunGpuGroups(ga, gpus, tuningServices)) code = 1;
+            if (!RunDisplayJobs(displayServices, displays, jobs, da.confirm)) code = 1;
+            return code;
+        };
+
         if (cmd == "-list") {
             for (adlx_uint i = 0; i < gpus->Size(); ++i) {
                 IADLXGPUPtr gpu;
@@ -1791,6 +2013,28 @@ int main(int argc, char* argv[]) {
                 std::cerr << "[!] GPU index " << targetGpu << " out of range." << std::endl;
                 exitCode = 1;
             }
+        } else if (cmd == "-load" && argc > 2 && [&] {
+                       // A RadTune profile is a saved -set command: run it as one.
+                       // Arguments after the file name are added to it (confirm=0,
+                       // more groups); fancurve=skip drops the profile's fan curves.
+                       std::vector<std::string> args;
+                       const ProfileKind kind = ReadProfileFile(argv[2], args);
+                       if (kind == ProfileKind::Missing) {
+                           std::cerr << "[!] Cannot open profile: " << argv[2] << std::endl;
+                           exitCode = 1;
+                           return true;
+                       }
+                       if (kind != ProfileKind::RadTune) return false;   // Adrenalin XML: below
+                       bool skipFan = false;
+                       for (int i = 3; i < argc; ++i) {
+                           if (std::string(argv[i]) == "fancurve=skip") skipFan = true;
+                           else args.push_back(argv[i]);
+                       }
+                       std::cout << "\033[1;33m[*] Loading RadTune profile: \033[0m" << argv[2] << std::endl;
+                       exitCode = runSet(args, skipFan);
+                       return true;
+                   }()) {
+            // handled above
         } else if (cmd == "-load" && argc > 2) {
             std::string path = argv[2];
             bool loadFan = true, argsOk = true;
@@ -1848,43 +2092,7 @@ int main(int argc, char* argv[]) {
                 if (!RunDisplayJobs(displayServices, displays, jobs, da.confirm)) exitCode = 1;
             }
         } else if (cmd == "-set" && argc > 2) {
-            GpuArgs ga;                             // gpu=N core=... groups
-            DisplayArgs da;                         // display=... colortemp=... groups
-            bool argsOk = true;
-
-            for (int i = 2; i < argc; ++i) {
-                const std::string arg = argv[i];
-                if (ga.Consume(arg, argsOk)) {
-                    // gpu= or a tuning key (see GpuArgs)
-                } else if (da.Consume(arg, argsOk)) {
-                    // a display key (see DisplayArgs)
-                } else {
-                    // Used to be ignored silently, so a typo like "fanmn=" looked
-                    // like it had been applied.
-                    std::cerr << " [!] Unknown argument '" << arg << "'." << std::endl;
-                    argsOk = false;
-                }
-            }
-            if (ga.groups.size() > 1 && !ga.AllHaveSettings(0)) argsOk = false;
-
-            // Which display each group goes to - settled before anything is applied.
-            IADLXDisplayServicesPtr displayServices;
-            IADLXDisplayListPtr displays;
-            std::vector<DisplayJob> jobs;
-            if (argsOk && !ResolveDisplayJobs(da, systemServices, displayServices, displays, jobs))
-                argsOk = false;
-
-            // GPU tuning runs unless the command holds display settings only.
-            const bool gpuWork = ga.Any() || !da.Any();
-            if (!argsOk) {
-                // Validate first, apply second: with a malformed command line the
-                // user's intent is unclear, so nothing is touched.
-                std::cerr << "[!] Nothing applied - fix the arguments above." << std::endl;
-                exitCode = 1;
-            } else {
-                if (gpuWork && !RunGpuGroups(ga, gpus, tuningServices)) exitCode = 1;
-                if (!RunDisplayJobs(displayServices, displays, jobs, da.confirm)) exitCode = 1;
-            }
+            exitCode = runSet(std::vector<std::string>(argv + 2, argv + argc), false);
 
         } else {
             std::cout << "Usage:" << std::endl;
@@ -1901,6 +2109,9 @@ int main(int argc, char* argv[]) {
             std::cout << "               [colordepth=6|8|10|12|14|16] [pixelformat=rgb|rgb-limited|ycbcr444|ycbcr422|ycbcr420] [confirm=0]" << std::endl;
             std::cout << "               (repeat display=... for more displays; also accepted after -load <xml>)" << std::endl;
             std::cout << "  RadTune -load profile.xml [gpu=N] [fancurve=skip] [gpu=M settings for other GPUs...]" << std::endl;
+            std::cout << "  RadTune -load profile.radtune [fancurve=skip] [more -set arguments]" << std::endl;
+            std::cout << "  RadTune -saveprofile <file> [-set] <same arguments as -set>   (a RadTune profile: GPUs and displays)" << std::endl;
+            std::cout << "  RadTune -readprofile <file> [fancurve=skip]                   (what a profile asks for; nothing is applied)" << std::endl;
             std::cout << "  RadTune -schedule <logon|startup|daily=HH:MM> <-set ...|-load ...>" << std::endl;
             std::cout << "  RadTune -schedule status | remove" << std::endl;
             exitCode = 1;   // unknown verb

@@ -11,7 +11,7 @@ A lightweight command-line tool to tune AMD GPU parameters using the AMD ADLX SD
   - **Power**: Adjust Power Limit percentage.
   - **Fan**: Toggle Zero RPM mode.
 - **Display Color**: Per-display color temperature, brightness, contrast, saturation and hue (Adrenalin's "Custom Color"), plus color depth and pixel format.
-- **XML Profile Support**: Load and apply custom tuning profiles (`.xml`) exported from AMD Software: Adrenalin Edition, with mapping for undervolting, power limit and fan curve.
+- **Profiles**: Save your settings (GPUs and displays) to a RadTune profile file and load them back, or load tuning profiles (`.xml`) exported from AMD Software: Adrenalin Edition, with mapping for undervolting, power limit and fan curve.
 - **Modern ADLX Integration**: Uses the latest ADLX SDK for compatibility with RDNA 2 (Navi 2x) and RDNA 3 (Navi 3x) architectures.
 
 ## Prerequisites
@@ -184,6 +184,34 @@ RadTune.exe -load "C:\path\to\performance_profile.xml" gpu=0 gpu=1 volt=-30 powe
 ```
 Adrenalin writes a fan curve into **every** export, even when you never enabled manual fan control, so `-load` applies it unless you pass `fancurve=skip`. Core clocks are applied when the profile has them (a `0` means "never set" and is skipped), and the VRAM frequency only when VRAM tuning is enabled in the profile. Any other setting in the profile is not applied; RadTune lists those feature IDs on an `[i] Not applied by -load` line.
 
+### 3b. RadTune Profiles
+Your own settings can be kept in a file too. A RadTune profile is a plain text file holding the arguments of a `-set` command, one per line (`#` starts a comment) - so it can hold several GPUs and several displays, which an Adrenalin export cannot.
+```bash
+# Write a command's settings to a file instead of applying them
+RadTune.exe -saveprofile "C:\my.radtune" -set gpu=0 volt=-50 power=10 fancurve=30:15,50:32,62:49,74:66,83:100 display=34M2C3500L colortemp=6500
+
+# Apply it - same checks and read-back as -set
+RadTune.exe -load "C:\my.radtune"
+
+# Apply it without its fan curve, or with something added on top
+RadTune.exe -load "C:\my.radtune" fancurve=skip
+RadTune.exe -load "C:\my.radtune" display=0 brightness=5
+
+# Show what a profile asks for (RadTune or Adrenalin), without applying anything
+RadTune.exe -readprofile "C:\my.radtune"
+```
+```
+# my.radtune
+gpu=0
+volt=-50
+power=10
+fancurve=30:15,50:32,62:49,74:66,83:100
+
+display=34M2C3500L
+colortemp=6500
+```
+`-load` tells the two kinds of profile apart by their content, not by the file name. `-saveprofile` checks the arguments like `-set` does and refuses to write a file that could not be loaded. The file is yours to edit by hand.
+
 ### 4. Automatic Scheduling (Task Scheduler)
 Register RadTune to re-apply your tuning automatically — no manual Task Scheduler clicking. The task is created with **highest privileges** (required by ADLX) for you.
 
@@ -207,18 +235,19 @@ RadTune.exe -schedule remove
 > The task runs **`RadTuneTask.exe`**, a tiny launcher that starts RadTune hidden, so no console window flashes at logon. Keep it in the same folder as `RadTune.exe` (it is in the release zip). Tasks created by older versions point at `RadTune.exe` directly — run `-schedule` again to get the windowless one.
 
 ### 5. GUI (RadTuneGUI.exe)
-Prefer not to type commands? `RadTuneGUI.exe` is a small native frontend for the CLI. It builds the same `-set` / `-load` / `-schedule` commands from a form and runs `RadTune.exe` for you, showing the output.
+Prefer not to type commands? `RadTuneGUI.exe` is a small native frontend for the CLI. It builds the same `-set` / `-schedule` commands from a form and runs `RadTune.exe` for you, showing the output.
 
 - Keep `RadTuneGUI.exe` **next to** `RadTune.exe` and `RadTuneTask.exe` (all three land in `build/Release/` and in the release zip); the GUI looks for the CLI in its own folder.
 - It requests administrator rights on launch, so the tuning it triggers has the privileges ADLX needs.
-- Five tabs: **Tuning** (clocks, voltage, VRAM, power), **Fan** (Zero RPM and the fan curve — plus min/target speed and acoustic limit on cards that have them), **Display** (per-monitor color sliders, color depth and pixel format), **Schedule** and **Live**.
+- Six tabs: **Tuning** (clocks, voltage, VRAM, power), **Fan** (Zero RPM and the fan curve — plus min/target speed and acoustic limit on cards that have them), **Display** (per-monitor color sliders, color depth and pixel format), **Profile**, **Schedule** and **Live**.
 - **Apply now** sits under both Tuning and Fan and always covers **both** pages.
 - The **Display** tab has its own **Apply to display**, which sends only what you changed. After a color depth or pixel format change it asks whether to keep it and goes back to the previous setting if you don't answer within 15 seconds.
 - The **Schedule** tab is the one place for the logon/startup/daily task. Tick what it should re-apply: **GPU tuning and fan** (the values on those two tabs) and any **display** — each ticked display gets back what it is set to when you press **Create schedule**, so different monitors keep different settings. With more than one GPU there is a box per card: the one selected on the Tuning tab is scheduled with the values in the form, the others with what they are set to at that moment (so tune each card, then create the schedule once). There is one task; creating it again replaces it. **Show status** / **Remove schedule** manage it.
 - It **reads the card at startup** — the form shows the GPU's real values without pressing anything. **Read from GPU** re-reads on demand.
 - Fields your card doesn't support are **disabled** (e.g. Core min on RX 9000). The **GPU dropdown** lists your actual cards; the **VRAM mem timing** dropdown lists only the presets *your* card supports.
 - The fan curve is five points (temperature °C → fan speed %). Fill all ten boxes to change it, or clear them all to leave it as it is.
-- With **Load profile** as the source, tick **Leave the fan curve as it is** to load everything but the profile's fan curve (the CLI's `fancurve=skip`) — Adrenalin writes a curve into every export, wanted or not.
+- The **Profile** tab saves and loads files. **Save profile...** writes a RadTune profile with what you tick — **GPU tuning and fan** (the values on those two tabs) and any **display** (what it is set to right now) — exactly like the Schedule tab's list. **Load profile...** opens a RadTune profile or an Adrenalin `.xml` export and puts its GPU values **into the Tuning and Fan tabs**: nothing is applied until you press **Apply now**, so you can check or change them first. If the file also holds displays (or other GPUs), the GUI asks whether to apply those right away; a color depth or pixel format change gets the same keep-or-revert countdown as on the Display tab. Tick **Leave the fan curve as it is** to load everything but the fan curve (the CLI's `fancurve=skip`) — Adrenalin writes a curve into every export, wanted or not.
+- A schedule created from the GUI holds a **copy of the values**, not a link to a profile file: after loading another profile, press **Create schedule** again. (From the command line, `-schedule logon -load "C:\my.radtune"` makes a task that re-reads the file every time.)
 - The **Live** tab shows telemetry refreshed once a second (streamed from a single `RadTune -monitor watch=1000` process, started when you open the tab and stopped when you leave it).
 - Results appear in a **dialog**, with an error icon when something was rejected.
 - The form **remembers your last settings** between runs (stored under `HKCU\Software\RadTune`).

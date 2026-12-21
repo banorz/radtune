@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <functional>
 #include <cstdlib>
 #include <utility>
 #include <initializer_list>
@@ -39,24 +40,26 @@ constexpr int CLIENT_W    = 584;
 constexpr int CLIENT_H    = CONTENT_TOP + SETTINGS_H + ACTIONS_H;
 
 enum : int {
-    IDC_SOURCE = 1001, IDC_GPU, IDC_READ, IDC_CORE, IDC_COREMIN, IDC_VOLT,
-    IDC_VRAM, IDC_MEMTIMING, IDC_POWER, IDC_ZERORPM, IDC_PROFILE, IDC_BROWSE, IDC_APPLY,
+    IDC_GPU = 1001, IDC_READ, IDC_CORE, IDC_COREMIN, IDC_VOLT,
+    IDC_VRAM, IDC_MEMTIMING, IDC_POWER, IDC_ZERORPM, IDC_APPLY,
     IDC_TRIGGER, IDC_TIME, IDC_SCHEDULE, IDC_STATUS, IDC_REMOVE, IDC_OUTPUT,
     IDC_TABS, IDC_REFRESH, IDC_LIVE,
     IDC_FANMIN, IDC_FANTARGET, IDC_ACOUSTIC,
     IDC_DISPLAY, IDC_DISP_READ, IDC_DISP_APPLY, IDC_DISP_DEPTH, IDC_DISP_FORMAT,
-    IDC_KEEP, IDC_REVERT, IDC_SKIPFAN,
+    IDC_KEEP, IDC_REVERT, IDC_SKIPFAN, IDC_PROF_SAVE, IDC_PROF_LOAD,
     IDC_DISP_BAR,                        // display sliders: IDC_DISP_BAR + i
     IDC_SCHED_DISP = IDC_DISP_BAR + 8,   // Schedule tab display boxes: IDC_SCHED_DISP + i
     IDC_SCHED_GPU = IDC_SCHED_DISP + 8,  // Schedule tab GPU boxes: IDC_SCHED_GPU + i
-    IDC_CURVE = IDC_SCHED_GPU + 8        // fan curve edits: IDC_CURVE + i (temperature), IDC_CURVE + 5 + i (speed)
+    IDC_PROF_DISP = IDC_SCHED_GPU + 8,   // Profile tab display boxes
+    IDC_PROF_GPU = IDC_PROF_DISP + 8,    // Profile tab GPU boxes
+    IDC_CURVE = IDC_PROF_GPU + 8         // fan curve edits: IDC_CURVE + i (temperature), IDC_CURVE + 5 + i (speed)
 };
 
 constexpr int CURVE_POINTS = 5;   // ADLX manual fan curve: 5 (temperature, speed) points
 
 HFONT g_font = nullptr, g_mono = nullptr, g_title = nullptr, g_sub = nullptr;
-HWND g_source, g_gpu, g_core, g_coremin, g_volt, g_vram, g_memtiming, g_power, g_zerorpm,
-     g_profile, g_browse, g_skipFan, g_trigger, g_time, g_status;
+HWND g_gpu, g_core, g_coremin, g_volt, g_vram, g_memtiming, g_power, g_zerorpm,
+     g_skipFan, g_trigger, g_time, g_status;
 // Tab strip and its two pages. Each page is a container child window holding
 // that tab's controls; exactly one is visible at a time. Overlapping sibling
 // windows (the first attempt) repaint over each other, so the Live page showed
@@ -111,31 +114,52 @@ bool g_dispVerify = false;
 std::wstring g_prevDepth, g_prevFormat, g_dispSentIndex;
 std::string g_dispDeferred;   // failed Apply output, shown once the signal is settled
 DWORD g_dispDeferredCode = 0;
-// ---- Schedule tab: what the scheduled task re-applies.
-// One box per GPU and one per display. Displays are remembered by NAME (an
+// ---- Tick lists: "what to include", one box per GPU and one per display.
+// The Schedule tab has one (what the task re-applies) and the Profile tab
+// another (what a saved profile holds). Displays are remembered by NAME (an
 // index changes when a monitor is unplugged, a name doesn't); GPUs by index
 // (twin cards share a name). Both are kept in the registry.
 constexpr int SCHED_ROWS = 6;        // display boxes
 constexpr int SCHED_GPU_ROWS = 4;    // GPU boxes
-constexpr int SCHED_GROUP_BASE = 258;   // height the page is laid out with before the rows are counted
-HWND g_pageAuto, g_schedGroup, g_schedGpuBox[SCHED_GPU_ROWS], g_schedDispLabel,
-     g_schedDispBox[SCHED_ROWS], g_autoStatus;
-int g_schedTop = 0, g_schedW = 0;        // top and width of the "re-applies" box
+constexpr int SCHED_GROUP_BASE = 258;   // box height a page is first laid out with, before the rows are counted
 struct MovedCtl { HWND h; int x, y; };
-std::vector<MovedCtl> g_whenCtls;        // everything under that box; slides with its height
+struct PickList {
+    const wchar_t* regGpus;              // registry value names
+    const wchar_t* regDisps;
+    int idGpu, idDisp;                   // control id of the first GPU / display box
+    HWND page = nullptr, group = nullptr, gpuBox[SCHED_GPU_ROWS] = {}, dispLabel = nullptr,
+         dispBox[SCHED_ROWS] = {};
+    int top = 0, width = 0;              // top and width of the box
+    std::vector<MovedCtl> below;         // everything under the box; slides with its height
+    std::vector<int> gpuRows;            // GPU index shown on each visible GPU row
+    std::vector<int> gpus;               // ticked GPUs
+    std::vector<std::wstring> dispRows;  // display name shown on each visible display row
+    std::vector<std::wstring> disps;     // ticked displays
+};
+PickList g_sched{ L"schedgpus", L"dispsched", IDC_SCHED_GPU, IDC_SCHED_DISP };
+PickList g_prof { L"profgpus",  L"profdisps", IDC_PROF_GPU,  IDC_PROF_DISP };
+HWND g_pageAuto, g_autoStatus, g_pageProfile, g_profStatus;
 std::vector<std::wstring> g_gpuNames;    // GPUs, as -gpus listed them
-std::vector<int> g_schedGpuRows;         // GPU index shown on each visible GPU row
-std::vector<int> g_schedGpus;            // ticked GPUs
-std::vector<std::wstring> g_schedRows;   // display name shown on each visible display row
 std::vector<std::wstring> g_dispNames;   // connected displays, as last read
 bool g_dispNamesKnown = false;
-std::vector<std::wstring> g_dispSched;   // ticked displays
-// Create schedule builds its command in steps: the selected GPU's part comes
-// from the form, but every other ticked GPU and every ticked display has to be
-// asked what it holds right now. The command waits here meanwhile (OnRunResult).
-std::wstring g_schedPending;
-std::vector<int> g_schedGpuQueue;        // other ticked GPUs still to be read
-bool g_schedHasGpu = false;              // the pending command holds GPU settings
+// Create schedule and Save profile build ONE command in steps: the selected
+// GPU's part comes from the form, but every other ticked GPU and every ticked
+// display has to be asked what it holds right now. The command waits here
+// meanwhile (PreparePayload / ContinueCollect / OnRunResult).
+std::wstring g_pending;                  // the command so far
+PickList* g_pendList = nullptr;          // the ticks it follows
+const wchar_t* g_pendNoun = L"schedule"; // "schedule" or "profile", for messages
+std::vector<int> g_pendGpuQueue;         // other ticked GPUs still to be read
+bool g_pendHasGpu = false;               // the command holds GPU settings
+// Load profile: the part of a loaded profile that is not for the form (other
+// GPUs, displays), and what guards a signal change made by applying it.
+std::wstring g_loadRest;
+struct Signal { int index; std::wstring depth, format; };
+std::vector<Signal> g_sigBefore;         // every display's signal before the profile was applied
+std::vector<Signal> g_sigRevert;         // the displays to put back, with their old signal
+bool g_loadFilledForm = false;           // the loaded profile also put values in the form
+std::string g_profDeferred;              // the apply's output, shown once the signal is settled
+DWORD g_profDeferredCode = 0;
 
 // memtiming combo index -> RadTune token. Index 0 is always "Leave unchanged"
 // (empty token). The rest is filled from the card's OWN supported list, which
@@ -249,52 +273,52 @@ std::wstring RegRead(const wchar_t* name) {
     return out;
 }
 
+// "a|b|c" -> list, for the registry.
+std::vector<std::wstring> SplitBar(const std::wstring& s) {
+    std::vector<std::wstring> out;
+    for (size_t p = 0; !s.empty() && p <= s.size();) {
+        const size_t bar = s.find(L'|', p);
+        const std::wstring n = s.substr(p, bar == std::wstring::npos ? std::wstring::npos : bar - p);
+        if (!n.empty()) out.push_back(n);
+        if (bar == std::wstring::npos) break;
+        p = bar + 1;
+    }
+    return out;
+}
+
 void SaveSettings() {
     auto e = [](HWND h, const wchar_t* n) { RegWrite(n, GetText(h)); };
     auto c = [](HWND h, const wchar_t* n) { RegWrite(n, std::to_wstring(ComboSel(h))); };
-    c(g_source, L"source"); c(g_gpu, L"gpu"); e(g_core, L"core"); e(g_coremin, L"coremin");
+    c(g_gpu, L"gpu"); e(g_core, L"core"); e(g_coremin, L"coremin");
     e(g_volt, L"volt"); e(g_vram, L"vram"); c(g_memtiming, L"memtiming"); e(g_power, L"power");
     c(g_zerorpm, L"zerorpm");
-    e(g_profile, L"profile"); c(g_trigger, L"trigger"); e(g_time, L"time");
-    std::wstring sched;
-    for (const std::wstring& n : g_dispSched) sched += (sched.empty() ? L"" : L"|") + n;
-    RegWrite(L"dispsched", sched);
+    c(g_trigger, L"trigger"); e(g_time, L"time");
     RegWrite(L"skipfan", SendMessageW(g_skipFan, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0");
-    std::wstring gs;
-    for (int i : g_schedGpus) gs += (gs.empty() ? L"" : L"|") + std::to_wstring(i);
-    RegWrite(L"schedgpus", gs.empty() ? L"none" : gs);   // "none" = deliberately no GPU, not "never chosen"
+    for (const PickList* L : { &g_sched, &g_prof }) {
+        std::wstring ds, gs;
+        for (const std::wstring& n : L->disps) ds += (ds.empty() ? L"" : L"|") + n;
+        for (int i : L->gpus) gs += (gs.empty() ? L"" : L"|") + std::to_wstring(i);
+        RegWrite(L->regDisps, ds);
+        RegWrite(L->regGpus, gs.empty() ? L"none" : gs);   // "none" = deliberately no GPU, not "never chosen"
+    }
 }
 
 void LoadSettings() {
     auto e = [](HWND h, const wchar_t* n) { std::wstring v = RegRead(n); if (!v.empty()) SetWindowTextW(h, v.c_str()); };
     auto c = [](HWND h, const wchar_t* n) { std::wstring v = RegRead(n); if (!v.empty()) SetCombo(h, _wtoi(v.c_str())); };
-    c(g_source, L"source"); e(g_core, L"core"); e(g_coremin, L"coremin");
+    e(g_core, L"core"); e(g_coremin, L"coremin");
     e(g_volt, L"volt"); e(g_vram, L"vram"); c(g_memtiming, L"memtiming"); e(g_power, L"power");
     c(g_zerorpm, L"zerorpm");
-    e(g_profile, L"profile"); c(g_trigger, L"trigger"); e(g_time, L"time");
-    g_dispSched.clear();
-    const std::wstring sched = RegRead(L"dispsched");
-    for (size_t p = 0; !sched.empty() && p <= sched.size();) {
-        const size_t bar = sched.find(L'|', p);
-        const std::wstring n = sched.substr(p, bar == std::wstring::npos ? std::wstring::npos : bar - p);
-        if (!n.empty()) g_dispSched.push_back(n);
-        if (bar == std::wstring::npos) break;
-        p = bar + 1;
-    }
+    c(g_trigger, L"trigger"); e(g_time, L"time");
     SendMessageW(g_skipFan, BM_SETCHECK, RegRead(L"skipfan") == L"1" ? BST_CHECKED : BST_UNCHECKED, 0);
-    g_schedGpus.clear();
-    const std::wstring gs = RegRead(L"schedgpus");
-    if (gs.empty()) {
+    for (PickList* L : { &g_sched, &g_prof }) {
+        L->disps = SplitBar(RegRead(L->regDisps));
+        L->gpus.clear();
+        const std::wstring gs = RegRead(L->regGpus);
         // Never chosen: the card the form is about, as before there was a choice.
-        g_schedGpus.push_back(_wtoi(RegRead(L"gpu").c_str()));
-    } else if (gs != L"none") {
-        for (size_t p = 0; p <= gs.size();) {
-            const size_t bar = gs.find(L'|', p);
-            const std::wstring n = gs.substr(p, bar == std::wstring::npos ? std::wstring::npos : bar - p);
-            if (!n.empty()) g_schedGpus.push_back(_wtoi(n.c_str()));
-            if (bar == std::wstring::npos) break;
-            p = bar + 1;
-        }
+        if (gs.empty()) L->gpus.push_back(_wtoi(RegRead(L"gpu").c_str()));
+        else if (gs != L"none")
+            for (const std::wstring& n : SplitBar(gs)) L->gpus.push_back(_wtoi(n.c_str()));
     }
 }
 
@@ -337,22 +361,16 @@ HWND LabeledEdit(HWND p, const wchar_t* label, int id, int y, int w = FLDW) {
 // ---------------------------------------------------------------------------
 // Command building + execution
 // ---------------------------------------------------------------------------
-void UpdateSourceState() {
-    const bool profile = ComboSel(g_source) == 1;
-    const bool manual = !profile;   // -load ignores the manual fields entirely
-    for (HWND h : { g_core, g_volt, g_vram, g_memtiming, g_power, g_zerorpm })
-        EnableWindow(h, manual);
-    EnableWindow(g_coremin,   manual && g_hasCoreMin);
-    EnableWindow(g_fanmin,    manual && g_hasFanMin);
-    EnableWindow(g_fantarget, manual && g_hasFanTarget);
-    EnableWindow(g_acoustic,  manual && g_hasAcoustic);
+// Fields for settings this card does not have stay disabled (see g_has*).
+void UpdateFieldState() {
+    EnableWindow(g_coremin,   g_hasCoreMin);
+    EnableWindow(g_fanmin,    g_hasFanMin);
+    EnableWindow(g_fantarget, g_hasFanTarget);
+    EnableWindow(g_acoustic,  g_hasAcoustic);
     for (int i = 0; i < CURVE_POINTS; ++i) {
-        EnableWindow(g_curveT[i], manual && g_hasCurve);
-        EnableWindow(g_curveS[i], manual && g_hasCurve);
+        EnableWindow(g_curveT[i], g_hasCurve);
+        EnableWindow(g_curveS[i], g_hasCurve);
     }
-    EnableWindow(g_profile, profile);
-    EnableWindow(g_browse, profile);
-    EnableWindow(g_skipFan, profile);
 }
 
 // The GPU dropdown lists device names; the CLI wants the index.
@@ -363,15 +381,6 @@ std::wstring SelectedGpu() {
 
 std::wstring BuildPayload(std::wstring& err) {
     const std::wstring gpu = SelectedGpu();
-    if (ComboSel(g_source) == 1) {  // Profile (-load)
-        const std::wstring path = Trim(GetText(g_profile));
-        if (path.empty()) { err = L"Select a profile .xml file first."; return L""; }
-        std::wstring s = L"-load " + Quote(path);
-        if (!gpu.empty()) s += L" gpu=" + gpu;
-        // Adrenalin writes a fan curve into every export, wanted or not.
-        if (SendMessageW(g_skipFan, BM_GETCHECK, 0, 0) == BST_CHECKED) s += L" fancurve=skip";
-        return s;
-    }
     std::wstring tail;
     auto add = [&](HWND h, const wchar_t* key) {
         const std::wstring v = Trim(GetText(h));
@@ -445,7 +454,7 @@ std::string RunAndCapture(const std::wstring& cmdLine, DWORD* exitCode = nullptr
 // and the CLI's exit code tells us whether it should be an error or a success.
 void SetStatus(const std::wstring& s) {
     // Every page that can start a command shows the same line.
-    for (HWND h : { g_status, g_dispStatus, g_autoStatus })
+    for (HWND h : { g_status, g_dispStatus, g_autoStatus, g_profStatus })
         if (h) SetWindowTextW(h, s.c_str());
 }
 
@@ -461,7 +470,9 @@ void ShowResultDialog(const std::string& acp, DWORD exitCode) {
 // window. Run it on a worker thread and post the captured output back so the UI
 // stays responsive.
 enum { RUN_SHOW = 1, RUN_READ = 2, RUN_GPUS = 3, RUN_DISP_READ = 4, RUN_DISP_APPLY = 5, RUN_DISP_REVERT = 6,
-       RUN_SCHED_DISP = 7, RUN_SCHED_GPU = 8 };
+       RUN_SCHED_DISP = 7, RUN_SCHED_GPU = 8,
+       RUN_PROF_READ = 9, RUN_PROF_BEFORE = 10, RUN_PROF_APPLY = 11, RUN_PROF_AFTER = 12, RUN_PROF_REVERT = 13,
+       RUN_PROF_REST = 14 };
 constexpr UINT WM_APP_RESULT = WM_APP + 1;
 
 bool g_busy = false;
@@ -486,6 +497,8 @@ void SetActionsEnabled(bool on) {
         EnableWindow(GetDlgItem(g_pageAuto, id), on);
     for (int id : { IDC_DISP_READ, IDC_DISP_APPLY })
         EnableWindow(GetDlgItem(g_pageDisplay, id), on);
+    for (int id : { IDC_PROF_SAVE, IDC_PROF_LOAD })
+        EnableWindow(GetDlgItem(g_pageProfile, id), on);
 }
 
 // Launches "RadTune.exe <args>" on a worker thread; the result comes back via
@@ -511,8 +524,6 @@ void StartRun(int kind, const std::wstring& args) {
 // Fills the manual fields from RadTune -get output. Returns true if any matched.
 bool ParseGetOutput(const std::string& raw) {
     const std::string clean = CleanOutput(raw);
-    SetCombo(g_source, 0);  // switch to Manual so fields are visible/editable
-    UpdateSourceState();
     bool got = false;
     // memtiming needs both lines before we can act: the supported list defines
     // the dropdown, the current value picks the entry. They arrive in order but
@@ -567,7 +578,7 @@ bool ParseGetOutput(const std::string& raw) {
     }
 
     // A key the card didn't report means the setting doesn't exist there: clear
-    // the field so a stale value can't be sent, and let UpdateSourceState
+    // the field so a stale value can't be sent, and let UpdateFieldState
     // disable it.
     if (got) {
         g_hasCoreMin = seenCoreMin;   g_hasFanMin = seenFanMin;  g_hasFanTarget = seenFanTarget;
@@ -576,7 +587,7 @@ bool ParseGetOutput(const std::string& raw) {
         if (!seenFanMin)    SetWindowTextW(g_fanmin, L"");
         if (!seenFanTarget) SetWindowTextW(g_fantarget, L"");
         if (!seenAcoustic)  SetWindowTextW(g_acoustic, L"");
-        UpdateSourceState();
+        UpdateFieldState();
     }
 
     if (!mtSupported.empty()) {
@@ -635,7 +646,7 @@ std::wstring GpuValuesFromGet(const std::string& raw) {
     return out;
 }
 
-void RefreshSchedList();   // defined below
+void RefreshPickLists();   // defined below
 
 // Fills the GPU dropdown from "-gpus" output (gpu0=NAME lines). Returns the
 // number of GPUs found.
@@ -662,7 +673,7 @@ int ParseGpusOutput(const std::string& raw) {
     if (sel < 0 || sel >= (int)names.size()) sel = 0;
     SetCombo(g_gpu, sel);
     g_gpuNames = names;
-    RefreshSchedList();
+    RefreshPickLists();
     return (int)names.size();
 }
 
@@ -754,28 +765,29 @@ void FillSignalCombo(HWND combo, std::vector<std::wstring>& tokens, const std::w
     EnableWindow(combo, sel >= 0);
 }
 
-// Rebuilds the boxes of the Schedule tab.
+// Rebuilds the boxes of a tick list.
 // GPUs: one per card; with a single card it is the plain "GPU tuning and fan"
-// box. The card selected on the Tuning tab is scheduled with the values in the
-// form, any other with what it holds when the schedule is created.
+// box. The card selected on the Tuning tab is taken with the values in the
+// form, any other with what it holds at that moment.
 // Displays: one per connected display name. Something ticked that is not there
 // right now stays listed, so it can still be seen and unticked.
-void RefreshSchedList() {
+void RefreshPickList(PickList& L) {
+    if (!L.group) return;   // page not built yet
     const int sel = _wtoi(SelectedGpu().c_str());
-    g_schedGpuRows.clear();
-    if (g_gpuNames.empty()) g_schedGpuRows.push_back(sel);   // list not read yet
-    for (int i = 0; i < (int)g_gpuNames.size(); ++i) g_schedGpuRows.push_back(i);
+    L.gpuRows.clear();
+    if (g_gpuNames.empty()) L.gpuRows.push_back(sel);   // list not read yet
+    for (int i = 0; i < (int)g_gpuNames.size(); ++i) L.gpuRows.push_back(i);
     if (!g_gpuNames.empty())
-        for (int i : g_schedGpus)
-            if (i >= (int)g_gpuNames.size()) g_schedGpuRows.push_back(i);
-    if (g_schedGpuRows.size() > SCHED_GPU_ROWS) g_schedGpuRows.resize(SCHED_GPU_ROWS);
-    const bool several = g_schedGpuRows.size() > 1;
+        for (int i : L.gpus)
+            if (i >= (int)g_gpuNames.size()) L.gpuRows.push_back(i);
+    if (L.gpuRows.size() > SCHED_GPU_ROWS) L.gpuRows.resize(SCHED_GPU_ROWS);
+    const bool several = L.gpuRows.size() > 1;
 
-    int y = g_schedTop + 26;
+    int y = L.top + 26;
     for (int i = 0; i < SCHED_GPU_ROWS; ++i) {
-        HWND b = g_schedGpuBox[i];
-        if (i >= (int)g_schedGpuRows.size()) { ShowWindow(b, SW_HIDE); continue; }
-        const int g = g_schedGpuRows[i];
+        HWND b = L.gpuBox[i];
+        if (i >= (int)L.gpuRows.size()) { ShowWindow(b, SW_HIDE); continue; }
+        const int g = L.gpuRows[i];
         std::wstring label = L"GPU tuning and fan  (the values on the Tuning and Fan tabs)";
         if (several) {
             label = L"GPU " + std::to_wstring(g);
@@ -784,35 +796,35 @@ void RefreshSchedList() {
                                                             : L"  -  what it is set to now");
         }
         SetWindowTextW(b, label.c_str());
-        const bool on = std::find(g_schedGpus.begin(), g_schedGpus.end(), g) != g_schedGpus.end();
+        const bool on = std::find(L.gpus.begin(), L.gpus.end(), g) != L.gpus.end();
         SendMessageW(b, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
         SetWindowPos(b, nullptr, LBLX, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
         ShowWindow(b, SW_SHOW);
         y += 26;
     }
     y += 8;
-    SetWindowPos(g_schedDispLabel, nullptr, LBLX, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    SetWindowPos(L.dispLabel, nullptr, LBLX, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
     y += 26;
 
-    g_schedRows.clear();
+    L.dispRows.clear();
     std::vector<std::wstring> labels;
     for (const std::wstring& n : g_dispNames) {
-        if (std::find(g_schedRows.begin(), g_schedRows.end(), n) != g_schedRows.end()) continue;
+        if (std::find(L.dispRows.begin(), L.dispRows.end(), n) != L.dispRows.end()) continue;
         const auto same = std::count(g_dispNames.begin(), g_dispNames.end(), n);
-        g_schedRows.push_back(n);
+        L.dispRows.push_back(n);
         labels.push_back(same > 1 ? n + L"  (x" + std::to_wstring(same) + L")" : n);
     }
-    for (const std::wstring& n : g_dispSched) {
-        if (std::find(g_schedRows.begin(), g_schedRows.end(), n) != g_schedRows.end()) continue;
-        g_schedRows.push_back(n);
+    for (const std::wstring& n : L.disps) {
+        if (std::find(L.dispRows.begin(), L.dispRows.end(), n) != L.dispRows.end()) continue;
+        L.dispRows.push_back(n);
         labels.push_back(n + L"  (not connected)");
     }
-    if (g_schedRows.size() > SCHED_ROWS) { g_schedRows.resize(SCHED_ROWS); labels.resize(SCHED_ROWS); }
+    if (L.dispRows.size() > SCHED_ROWS) { L.dispRows.resize(SCHED_ROWS); labels.resize(SCHED_ROWS); }
     for (int i = 0; i < SCHED_ROWS; ++i) {
-        HWND b = g_schedDispBox[i];
-        if (i < (int)g_schedRows.size()) {
+        HWND b = L.dispBox[i];
+        if (i < (int)L.dispRows.size()) {
             SetWindowTextW(b, labels[i].c_str());
-            const bool on = std::find(g_dispSched.begin(), g_dispSched.end(), g_schedRows[i]) != g_dispSched.end();
+            const bool on = std::find(L.disps.begin(), L.disps.end(), L.dispRows[i]) != L.disps.end();
             SendMessageW(b, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
             EnableWindow(b, TRUE);
         } else if (i == 0) {
@@ -829,12 +841,17 @@ void RefreshSchedList() {
         y += 26;
     }
 
-    // The box ends where its rows do, and the "When" group follows it.
-    const int groupH = y - g_schedTop + 6;
-    SetWindowPos(g_schedGroup, nullptr, 0, 0, g_schedW, groupH, SWP_NOMOVE | SWP_NOZORDER);
-    for (const MovedCtl& c : g_whenCtls)
+    // The box ends where its rows do, and what is under it follows.
+    const int groupH = y - L.top + 6;
+    SetWindowPos(L.group, nullptr, 0, 0, L.width, groupH, SWP_NOMOVE | SWP_NOZORDER);
+    for (const MovedCtl& c : L.below)
         SetWindowPos(c.h, nullptr, c.x, c.y + groupH - SCHED_GROUP_BASE, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-    InvalidateRect(g_pageAuto, nullptr, TRUE);
+    InvalidateRect(L.page, nullptr, TRUE);
+}
+
+void RefreshPickLists() {
+    RefreshPickList(g_sched);
+    RefreshPickList(g_prof);
 }
 
 // Fills the Display tab from "RadTune -getdisplay" output: displayN=NAME lines
@@ -887,7 +904,7 @@ bool ParseDisplayOutput(const std::string& raw) {
     SetCombo(g_display, valid ? index : 0);
     g_dispNames = names;
     g_dispNamesKnown = true;
-    RefreshSchedList();
+    RefreshPickLists();
 
     for (int i = 0; i < DISP_CTLS; ++i) {
         DispCtl& c = g_disp[i];
@@ -911,25 +928,23 @@ bool ParseDisplayOutput(const std::string& raw) {
     return valid;
 }
 
-// A GPU box on the Schedule tab was clicked.
-void OnToggleSchedGpu(int row) {
-    if (row < 0 || row >= (int)g_schedGpuRows.size()) return;
-    const int g = g_schedGpuRows[row];
-    const bool on = SendMessageW(g_schedGpuBox[row], BM_GETCHECK, 0, 0) == BST_CHECKED;
-    const auto it = std::find(g_schedGpus.begin(), g_schedGpus.end(), g);
-    if (on && it == g_schedGpus.end()) g_schedGpus.push_back(g);
-    if (!on && it != g_schedGpus.end()) g_schedGpus.erase(it);
-    SaveSettings();
-}
-
-// A display box on the Schedule tab was clicked.
-void OnToggleSchedDisplay(int row) {
-    if (row < 0 || row >= (int)g_schedRows.size()) return;
-    const std::wstring name = g_schedRows[row];
-    const bool on = SendMessageW(g_schedDispBox[row], BM_GETCHECK, 0, 0) == BST_CHECKED;
-    const auto it = std::find(g_dispSched.begin(), g_dispSched.end(), name);
-    if (on && it == g_dispSched.end()) g_dispSched.push_back(name);
-    if (!on && it != g_dispSched.end()) g_dispSched.erase(it);
+// A box of a tick list was clicked.
+void OnTogglePick(PickList& L, bool gpu, int row) {
+    if (gpu) {
+        if (row < 0 || row >= (int)L.gpuRows.size()) return;
+        const int g = L.gpuRows[row];
+        const bool on = SendMessageW(L.gpuBox[row], BM_GETCHECK, 0, 0) == BST_CHECKED;
+        const auto it = std::find(L.gpus.begin(), L.gpus.end(), g);
+        if (on && it == L.gpus.end()) L.gpus.push_back(g);
+        if (!on && it != L.gpus.end()) L.gpus.erase(it);
+    } else {
+        if (row < 0 || row >= (int)L.dispRows.size()) return;
+        const std::wstring name = L.dispRows[row];
+        const bool on = SendMessageW(L.dispBox[row], BM_GETCHECK, 0, 0) == BST_CHECKED;
+        const auto it = std::find(L.disps.begin(), L.disps.end(), name);
+        if (on && it == L.disps.end()) L.disps.push_back(name);
+        if (!on && it != L.disps.end()) L.disps.erase(it);
+    }
     SaveSettings();
 }
 
@@ -937,7 +952,8 @@ void OnToggleSchedDisplay(int row) {
 // one " display=TARGET key=value ..." group per ticked display that is connected,
 // holding what that display is set to right now. Ticked displays that are not
 // connected are listed in `missing` - there is nothing to read their values from.
-bool BuildDisplayGroups(const std::string& raw, std::wstring& groups, std::wstring& missing) {
+bool BuildDisplayGroups(const std::string& raw, const std::vector<std::wstring>& wanted,
+                        std::wstring& groups, std::wstring& missing) {
     const std::string clean = CleanOutput(raw);
     std::vector<std::wstring> names;
     std::vector<std::pair<int, std::wstring>> sections;   // display index, its " key=value" list
@@ -960,12 +976,12 @@ bool BuildDisplayGroups(const std::string& raw, std::wstring& groups, std::wstri
     }
     if (names.empty()) return false;
 
-    for (const std::wstring& n : g_dispSched)
+    for (const std::wstring& n : wanted)
         if (std::find(names.begin(), names.end(), n) == names.end()) missing += L"  " + n + L"\r\n";
     for (const auto& sec : sections) {
         if (sec.first < 0 || sec.first >= (int)names.size() || sec.second.empty()) continue;
         const std::wstring& name = names[sec.first];
-        if (std::find(g_dispSched.begin(), g_dispSched.end(), name) == g_dispSched.end()) continue;
+        if (std::find(wanted.begin(), wanted.end(), name) == wanted.end()) continue;
         // By name when the name can't be mistaken for an index or another
         // monitor; two identical monitors can only be told apart by index.
         const bool byName = std::count(names.begin(), names.end(), name) == 1 && !name.empty() &&
@@ -1113,12 +1129,228 @@ bool ConfirmKeepSignal(int seconds) {
     return st.keep;
 }
 
+// --- Load profile ------------------------------------------------------------
+// "RadTune -readprofile <file>" prints what a profile asks for as -set
+// arguments, one per line. The settings for the GPU shown in the form go INTO
+// the form, to be checked and applied by hand. Whatever else the profile holds
+// (displays, other GPUs) has no form to go to and can only be applied as it is,
+// so the user is asked first.
+struct ProfGroup {
+    bool display = false;
+    bool hasTarget = false;
+    std::wstring target;                                       // GPU index, or display name / index
+    std::vector<std::pair<std::wstring, std::wstring>> kv;
+};
+
+std::vector<ProfGroup> ParseProfileOutput(const std::string& raw) {
+    const std::string clean = CleanOutput(raw);
+    std::vector<ProfGroup> groups;
+    int curGpu = -1, curDisp = -1;
+    size_t pos = 0;
+    while (pos < clean.size()) {
+        size_t nl = clean.find("\r\n", pos);
+        std::string line = clean.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = (nl == std::string::npos) ? clean.size() : nl + 2;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = line.substr(0, eq);
+        const std::wstring val = Trim(AcpToWide(line.substr(eq + 1)));
+        if (key == "gpu" || key == "display") {
+            ProfGroup g;
+            g.display = key == "display";
+            g.hasTarget = true;
+            g.target = val;
+            groups.push_back(g);
+            (g.display ? curDisp : curGpu) = (int)groups.size() - 1;
+            continue;
+        }
+        bool disp = key == "colordepth" || key == "pixelformat";
+        for (const DispCtl& c : g_disp) disp = disp || key == c.key;
+        int& cur = disp ? curDisp : curGpu;
+        if (cur < 0) {   // settings written before any gpu= / display=
+            ProfGroup g;
+            g.display = disp;
+            groups.push_back(g);
+            cur = (int)groups.size() - 1;
+        }
+        groups[cur].kv.emplace_back(AcpToWide(key), val);
+    }
+    return groups;
+}
+
+// Puts a profile's GPU settings into the Tuning and Fan fields. A field the
+// profile says nothing about is emptied ("leave unchanged"), so that Apply now
+// applies the profile and nothing else. Returns the keys that could not be
+// shown because this card does not have them.
+std::wstring FillFormFromProfile(const ProfGroup& g) {
+    for (HWND h : { g_core, g_coremin, g_volt, g_vram, g_power, g_fanmin, g_fantarget, g_acoustic })
+        SetWindowTextW(h, L"");
+    SetCombo(g_memtiming, 0);
+    SetCombo(g_zerorpm, 0);
+    for (int i = 0; i < CURVE_POINTS; ++i) {
+        SetWindowTextW(g_curveT[i], L"");
+        SetWindowTextW(g_curveS[i], L"");
+    }
+    std::wstring skipped;
+    for (const auto& [k, v] : g.kv) {
+        bool shown = true;
+        auto put = [&](HWND h, bool has) { if (has) SetWindowTextW(h, v.c_str()); else shown = false; };
+        if      (k == L"core")      put(g_core, true);
+        else if (k == L"coremin")   put(g_coremin, g_hasCoreMin);
+        else if (k == L"volt")      put(g_volt, true);
+        else if (k == L"vram")      put(g_vram, true);
+        else if (k == L"power")     put(g_power, true);
+        else if (k == L"fanmin")    put(g_fanmin, g_hasFanMin);
+        else if (k == L"fantarget") put(g_fantarget, g_hasFanTarget);
+        else if (k == L"acoustic")  put(g_acoustic, g_hasAcoustic);
+        else if (k == L"zerorpm")   SetCombo(g_zerorpm, v == L"1" ? 1 : 2);
+        else if (k == L"memtiming") {
+            shown = false;
+            for (size_t i = 1; i < g_memtimingTokens.size(); ++i)
+                if (g_memtimingTokens[i] == v) { SetCombo(g_memtiming, (int)i); shown = true; break; }
+        } else if (k == L"fancurve") {
+            std::vector<std::pair<std::wstring, std::wstring>> points;
+            for (size_t p = 0; p <= v.size();) {
+                const size_t c = v.find(L',', p);
+                const std::wstring pt = v.substr(p, c == std::wstring::npos ? std::wstring::npos : c - p);
+                const size_t colon = pt.find(L':');
+                if (colon != std::wstring::npos) points.emplace_back(pt.substr(0, colon), pt.substr(colon + 1));
+                if (c == std::wstring::npos) break;
+                p = c + 1;
+            }
+            shown = g_hasCurve && points.size() == CURVE_POINTS;
+            for (int i = 0; shown && i < CURVE_POINTS; ++i) {
+                SetWindowTextW(g_curveT[i], points[i].first.c_str());
+                SetWindowTextW(g_curveS[i], points[i].second.c_str());
+            }
+        } else shown = false;
+        if (!shown) skipped += (skipped.empty() ? L"" : L", ") + k;
+    }
+    return skipped;
+}
+
+// colordepth / pixelformat of every display, from "-getdisplay display=all".
+std::vector<Signal> ParseSignals(const std::string& raw) {
+    const std::string clean = CleanOutput(raw);
+    std::vector<Signal> out;
+    size_t pos = 0;
+    while (pos < clean.size()) {
+        size_t nl = clean.find("\r\n", pos);
+        std::string line = clean.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = (nl == std::string::npos) ? clean.size() : nl + 2;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = line.substr(0, eq);
+        const std::wstring val = Trim(AcpToWide(line.substr(eq + 1)));
+        if (key == "display") out.push_back({ atoi(line.substr(eq + 1).c_str()), L"", L"" });
+        else if (!out.empty() && key == "colordepth")  out.back().depth = val;
+        else if (!out.empty() && key == "pixelformat") out.back().format = val;
+    }
+    return out;
+}
+
+// Puts the signal of the displays in g_sigRevert back to what it was.
+std::wstring RevertSignalsCommand() {
+    std::wstring cmd = L"-set";
+    for (const Signal& s : g_sigRevert) {
+        if (s.depth.empty() && s.format.empty()) continue;
+        cmd += L" display=" + std::to_wstring(s.index);
+        if (!s.depth.empty())  cmd += L" colordepth=" + s.depth;
+        if (!s.format.empty()) cmd += L" pixelformat=" + s.format;
+    }
+    return cmd + L" confirm=0";
+}
+
+void StartRun(int kind, const std::wstring& args);
+
+// A profile was read: fill the form, then offer to apply the rest.
+void OnProfileRead(const std::string& raw) {
+    const std::vector<ProfGroup> groups = ParseProfileOutput(raw);
+    const std::wstring sel = SelectedGpu();
+
+    // For the form: settings with no gpu= (an Adrenalin profile), else the
+    // group written for the card the form shows.
+    const ProfGroup* form = nullptr;
+    bool anyGpu = false;
+    for (const ProfGroup& g : groups) {
+        if (g.display || g.kv.empty()) continue;
+        anyGpu = true;
+        if (!form && !g.hasTarget) form = &g;
+    }
+    for (const ProfGroup& g : groups)
+        if (!form && !g.display && !g.kv.empty() && g.target == sel) form = &g;
+
+    std::wstring msg;
+    if (form) {
+        const std::wstring skipped = FillFormFromProfile(*form);
+        msg = L"Loaded into the Tuning and Fan tabs (GPU " + sel + L"):\r\n";
+        for (const auto& [k, v] : form->kv) msg += L"\r\n   " + k + L" = " + v;
+        msg += L"\r\n\r\nNothing is applied yet: check the values, then press Apply now.";
+        if (!skipped.empty()) msg += L"\r\n\r\nNot available on this card, so left out: " + skipped;
+    } else if (anyGpu) {
+        msg = L"This profile has nothing for GPU " + sel + L", the card shown on the Tuning tab.";
+    }
+
+    // Everything else. Display settings written without display= go first, or
+    // they would be read as part of the group before them.
+    std::wstring rest, restList;
+    bool signal = false;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (const ProfGroup& g : groups) {
+            if (&g == form || g.kv.empty() || g.hasTarget != (pass == 1)) continue;
+            if (g.hasTarget) {
+                std::wstring token = (g.display ? L"display=" : L"gpu=") + g.target;
+                if (token.find(L' ') != std::wstring::npos) token = Quote(token);
+                rest += L" " + token;
+            }
+            for (const auto& [k, v] : g.kv) {
+                rest += L" " + k + L"=" + v;
+                if (k == L"colordepth" || k == L"pixelformat") signal = true;
+            }
+            restList += L"   " + (g.display ? (g.hasTarget ? L"display " + g.target : std::wstring(L"the display"))
+                                            : L"GPU " + g.target) + L"\r\n";
+        }
+    }
+
+    if (!form && rest.empty()) {
+        SetStatus(L"");
+        MessageBoxW(g_main, msg.empty() ? L"The profile holds no settings." : msg.c_str(),
+                    L"RadTune", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    g_loadFilledForm = form != nullptr;
+    SetStatus(form ? L"Profile loaded into the Tuning and Fan tabs - not applied yet." : L"");
+    if (rest.empty()) {
+        MessageBoxW(g_main, msg.c_str(), L"RadTune", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    msg += std::wstring(msg.empty() ? L"The profile holds" : L"\r\n\r\nThe profile also holds") +
+           L" settings for:\r\n\r\n" + restList + L"\r\nApply those now?";
+    if (MessageBoxW(g_main, msg.c_str(), L"RadTune", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+
+    g_loadRest = rest;
+    g_dispLoaded = false;   // the Display tab would go on showing the old values
+    // A color depth or pixel format the cable cannot carry can blank a screen:
+    // record every display's signal first, so that it can be put back.
+    if (signal) StartRun(RUN_PROF_BEFORE, L"-getdisplay display=all");
+    else StartRun(RUN_PROF_REST, L"-set" + rest);
+}
+
+// The rest of a loaded profile was applied: say how it went, and that the
+// values put in the form are still waiting for Apply now.
+void ShowProfileRestResult(const std::string& out, DWORD code) {
+    SetStatus(code != 0 ? L"Failed."
+              : g_loadFilledForm ? L"Done - the Tuning and Fan values are not applied yet." : L"Done.");
+    ShowResultDialog(out, code);
+}
+
 void OnReadGpu();   // defined below; the -gpus result chains straight into it
-void ContinueSchedule();
+void ContinueCollect();
 
 // Runs on the UI thread when a worker finishes (WM_APP_RESULT).
 void OnRunResult(int kind, const std::string& raw, DWORD exitCode) {
     bool chainRead = false;
+    std::function<void()> then;   // what follows, once this command is out of the way
     // What the Display tab does once this command is out of the way.
     enum { AFTER_NONE, AFTER_READ_DISPLAY, AFTER_CONFIRM, AFTER_REVERT, AFTER_SCHEDULE, AFTER_SCHEDULE_NEXT } after = AFTER_NONE;
     // Reads are routine and their result is visible in the fields, so they only
@@ -1164,38 +1396,89 @@ void OnRunResult(int kind, const std::string& raw, DWORD exitCode) {
         after = AFTER_READ_DISPLAY;   // show what the driver really holds now
     } else if (kind == RUN_SCHED_GPU) {
         // Another ticked GPU answered: its current values become its group.
-        const int g = g_schedGpuQueue.empty() ? 0 : g_schedGpuQueue.front();
+        const int g = g_pendGpuQueue.empty() ? 0 : g_pendGpuQueue.front();
         const std::wstring values = exitCode == 0 ? GpuValuesFromGet(raw) : L"";
         if (values.empty()) {
-            g_schedGpuQueue.clear();
+            g_pendGpuQueue.clear();
             SetStatus(L"Failed.");
             if (exitCode != 0) ShowResultDialog(raw, exitCode);
             else MessageBoxW(g_main, (L"GPU " + std::to_wstring(g) + L" reported no tuning values, so there is nothing "
-                                      L"to schedule for it. Untick it on the Schedule tab.").c_str(),
+                                      L"of it for the " + g_pendNoun + L". Untick it.").c_str(),
                              L"RadTune", MB_OK | MB_ICONWARNING);
         } else {
-            g_schedPending += L" gpu=" + std::to_wstring(g) + values;
-            g_schedHasGpu = true;
-            g_schedGpuQueue.erase(g_schedGpuQueue.begin());
+            g_pending += L" gpu=" + std::to_wstring(g) + values;
+            g_pendHasGpu = true;
+            g_pendGpuQueue.erase(g_pendGpuQueue.begin());
             after = AFTER_SCHEDULE_NEXT;
         }
     } else if (kind == RUN_SCHED_DISP) {
-        // The displays answered: finish the schedule that was waiting for them.
+        // The displays answered: finish the command that was waiting for them.
         std::wstring groups, missing;
-        if (exitCode != 0 || !BuildDisplayGroups(raw, groups, missing)) {
+        if (exitCode != 0 || !g_pendList || !BuildDisplayGroups(raw, g_pendList->disps, groups, missing)) {
             SetStatus(L"Failed.");
             ShowResultDialog(raw, exitCode != 0 ? exitCode : 1);
-        } else if (groups.empty() && !g_schedHasGpu) {
+        } else if (groups.empty() && !g_pendHasGpu) {
             SetStatus(L"");
-            MessageBoxW(g_main, L"Nothing to schedule: none of the ticked displays is connected.",
+            MessageBoxW(g_main, (std::wstring(L"Nothing for the ") + g_pendNoun +
+                                 L": none of the ticked displays is connected.").c_str(),
                         L"RadTune", MB_OK | MB_ICONWARNING);
         } else {
             if (!missing.empty())
-                MessageBoxW(g_main, (L"Not connected right now, so left out of the schedule:\r\n\r\n" + missing).c_str(),
+                MessageBoxW(g_main, (std::wstring(L"Not connected right now, so left out of the ") + g_pendNoun +
+                                     L":\r\n\r\n" + missing).c_str(),
                             L"RadTune", MB_OK | MB_ICONWARNING);
-            g_schedPending += groups;
+            g_pending += groups;
             after = AFTER_SCHEDULE;
         }
+    } else if (kind == RUN_PROF_READ) {
+        if (exitCode != 0) {
+            SetStatus(L"The profile could not be read.");
+            ShowResultDialog(raw, exitCode);
+        } else {
+            then = [raw] { OnProfileRead(raw); };
+        }
+    } else if (kind == RUN_PROF_BEFORE) {
+        // Every display's signal as it is now, before the profile touches it.
+        g_sigBefore = ParseSignals(raw);
+        if (exitCode != 0 || g_sigBefore.empty()) {
+            SetStatus(L"Failed.");
+            ShowResultDialog(raw, exitCode != 0 ? exitCode : 1);
+        } else {
+            then = [] { StartRun(RUN_PROF_APPLY, L"-set" + g_loadRest + L" confirm=0"); };
+        }
+    } else if (kind == RUN_PROF_APPLY) {
+        // Shown once the signal is settled: a modal box here would stop the
+        // keep/revert countdown from ever starting.
+        g_profDeferred = raw;
+        g_profDeferredCode = exitCode;
+        then = [] { StartRun(RUN_PROF_AFTER, L"-getdisplay display=all"); };
+    } else if (kind == RUN_PROF_AFTER) {
+        const std::vector<Signal> now = ParseSignals(raw);
+        // Not knowing what the signal did is reason enough to put the old one back.
+        const bool unknown = exitCode != 0 || now.size() != g_sigBefore.size();
+        g_sigRevert.clear();
+        if (unknown) g_sigRevert = g_sigBefore;
+        for (size_t i = 0; !unknown && i < now.size(); ++i)
+            if (now[i].depth != g_sigBefore[i].depth || now[i].format != g_sigBefore[i].format)
+                g_sigRevert.push_back(g_sigBefore[i]);
+        then = [unknown] {
+            if (!g_sigRevert.empty() && (unknown || !ConfirmKeepSignal(15))) {
+                StartRun(RUN_PROF_REVERT, RevertSignalsCommand());
+                return;
+            }
+            ShowProfileRestResult(g_profDeferred, g_profDeferredCode);
+        };
+    } else if (kind == RUN_PROF_REVERT) {
+        then = [raw, exitCode] {
+            SetStatus(exitCode == 0 ? L"Display signal put back." : L"Failed.");
+            if (exitCode != 0) ShowResultDialog(raw, exitCode);
+            // What the profile's command printed still says the signal was
+            // applied; it was, and then it was taken back.
+            ShowResultDialog(g_profDeferred + "\r\n[!] The display signal change was not kept: color depth and "
+                             "pixel format are back to what they were.\r\n", g_profDeferredCode);
+        };
+    } else if (kind == RUN_PROF_REST) {
+        then = [raw, exitCode] { ShowProfileRestResult(raw, exitCode); };
     } else if (kind == RUN_DISP_REVERT) {
         if (exitCode != 0) ShowResultDialog(raw, exitCode);
         after = AFTER_READ_DISPLAY;
@@ -1206,11 +1489,16 @@ void OnRunResult(int kind, const std::string& raw, DWORD exitCode) {
     SaveSettings();
     g_busy = false;
     SetActionsEnabled(true);
+    if (then) {
+        then();
+        if (!g_busy && g_dispPending) OnReadDisplay();
+        return;
+    }
     if (chainRead) OnReadGpu();
     else if (after == AFTER_READ_DISPLAY) OnReadDisplay();
     else if (after == AFTER_REVERT) RevertSignal();
-    else if (after == AFTER_SCHEDULE) StartRun(RUN_SHOW, g_schedPending);
-    else if (after == AFTER_SCHEDULE_NEXT) ContinueSchedule();
+    else if (after == AFTER_SCHEDULE) StartRun(RUN_SHOW, g_pending);
+    else if (after == AFTER_SCHEDULE_NEXT) ContinueCollect();
     else if (after == AFTER_CONFIRM && !ConfirmKeepSignal(15)) RevertSignal();
     else {
         if (after == AFTER_CONFIRM) SetStatus(L"Display signal kept.");
@@ -1226,37 +1514,61 @@ void OnApply() {
     StartRun(RUN_SHOW, payload);
 }
 
-// One task holds everything ticked on the Schedule tab, as ONE command:
+// Create schedule and Save profile want the same thing: ONE -set command that
+// holds everything ticked in a list.
 //   -set gpu=0 <the form> gpu=1 <what GPU 1 holds> display=NAME <what it holds> ...
-// (or -load <profile> gpu=0 ... when the form's source is a profile).
-void OnSchedule() {
-    if (g_busy) return;
+// PreparePayload checks the ticks and returns the part that comes from the
+// form; ContinueCollect then asks the CLI for the rest, one question at a time,
+// and OnRunResult appends each answer to g_pending.
+bool PreparePayload(PickList& L, const wchar_t* noun, std::wstring& payload) {
     const int sel = _wtoi(SelectedGpu().c_str());
     bool selTicked = false;
     std::vector<int> others;
     std::wstring gone;
-    for (int g : g_schedGpus) {
+    for (int g : L.gpus) {
         if (g == sel) selTicked = true;
         else if (g >= 0 && g < (int)g_gpuNames.size()) others.push_back(g);
         else gone += (gone.empty() ? L"GPU " : L", GPU ") + std::to_wstring(g);
     }
-    const bool withDisplays = !g_dispSched.empty();
-    if (!selTicked && others.empty() && !withDisplays) {
-        MessageBoxW(g_main, L"Nothing to schedule: tick a GPU or at least one display.",
+    if (!selTicked && others.empty() && L.disps.empty()) {
+        MessageBoxW(g_main, (std::wstring(L"Nothing for the ") + noun + L": tick a GPU or at least one display.").c_str(),
                     L"RadTune", MB_OK | MB_ICONWARNING);
-        return;
+        return false;
     }
-    std::wstring payload = L"-set";   // no values from the form
+    payload = L"-set";   // no values from the form
     if (selTicked) {
         std::wstring err;
         payload = BuildPayload(err);
         if (payload.empty()) {
-            if (withDisplays || !others.empty())
-                err += L"\r\n\r\nTo leave this GPU out of the schedule, untick it on the Schedule tab.";
+            if (!L.disps.empty() || !others.empty())
+                err += std::wstring(L"\r\n\r\nTo leave this GPU out of the ") + noun + L", untick it.";
             MessageBoxW(g_main, err.c_str(), L"RadTune", MB_OK | MB_ICONWARNING);
-            return;
+            return false;
         }
     }
+    if (!gone.empty())
+        MessageBoxW(g_main, (std::wstring(L"Not found right now, so left out of the ") + noun + L":\r\n\r\n" + gone).c_str(),
+                    L"RadTune", MB_OK | MB_ICONWARNING);
+    g_pendList = &L;
+    g_pendNoun = noun;
+    g_pendHasGpu = selTicked;
+    g_pendGpuQueue = others;
+    return true;
+}
+
+// Next question to the CLI, or the command itself once nothing is left to ask.
+void ContinueCollect() {
+    if (!g_pendGpuQueue.empty())
+        StartRun(RUN_SCHED_GPU, L"-get gpu=" + std::to_wstring(g_pendGpuQueue.front()));
+    else if (g_pendList && !g_pendList->disps.empty())
+        StartRun(RUN_SCHED_DISP, L"-getdisplay display=all");
+    else
+        StartRun(RUN_SHOW, g_pending);
+}
+
+// One task holds everything ticked on the Schedule tab.
+void OnSchedule() {
+    if (g_busy) return;
     std::wstring trigger = Trim(GetText(g_trigger));  // logon | startup | daily
     if (trigger == L"daily") {
         const std::wstring t = Trim(GetText(g_time));
@@ -1266,24 +1578,49 @@ void OnSchedule() {
         }
         trigger += L"=" + t;
     }
-    if (!gone.empty())
-        MessageBoxW(g_main, (L"Not found right now, so left out of the schedule:\r\n\r\n" + gone).c_str(),
-                    L"RadTune", MB_OK | MB_ICONWARNING);
-    g_schedPending = L"-schedule " + trigger + L" " + payload;
-    g_schedHasGpu = selTicked;
-    g_schedGpuQueue = others;
-    ContinueSchedule();
+    std::wstring payload;
+    if (!PreparePayload(g_sched, L"schedule", payload)) return;
+    g_pending = L"-schedule " + trigger + L" " + payload;
+    ContinueCollect();
 }
 
-// Next question to the CLI, or the schedule itself once nothing is left to ask.
-// OnRunResult appends each answer to g_schedPending.
-void ContinueSchedule() {
-    if (!g_schedGpuQueue.empty())
-        StartRun(RUN_SCHED_GPU, L"-get gpu=" + std::to_wstring(g_schedGpuQueue.front()));
-    else if (!g_dispSched.empty())
-        StartRun(RUN_SCHED_DISP, L"-getdisplay display=all");
-    else
-        StartRun(RUN_SHOW, g_schedPending);
+// One file holds everything ticked on the Profile tab. The CLI writes it
+// ("-saveprofile <file> -set ..."), so the GUI never has to know the format.
+void OnSaveProfile() {
+    if (g_busy) return;
+    std::wstring payload;
+    if (!PreparePayload(g_prof, L"profile", payload)) return;
+    wchar_t file[MAX_PATH] = L"";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_main;
+    ofn.lpstrFilter = L"RadTune profile (*.radtune)\0*.radtune\0All files (*.*)\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"radtune";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&ofn)) return;
+    g_pending = L"-saveprofile " + Quote(file) + L" " + payload;
+    ContinueCollect();
+}
+
+// Reads a RadTune profile, or one exported from Adrenalin; OnProfileRead takes
+// it from there.
+void OnLoadProfile() {
+    if (g_busy) return;
+    wchar_t file[MAX_PATH] = L"";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_main;
+    ofn.lpstrFilter = L"Profiles (*.radtune;*.xml)\0*.radtune;*.xml\0All files (*.*)\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameW(&ofn)) return;
+    std::wstring cmd = L"-readprofile " + Quote(file);
+    // Adrenalin writes a fan curve into every export, wanted or not.
+    if (SendMessageW(g_skipFan, BM_GETCHECK, 0, 0) == BST_CHECKED) cmd += L" fancurve=skip";
+    StartRun(RUN_PROF_READ, cmd);
 }
 
 void OnReadGpu() {
@@ -1365,16 +1702,35 @@ void StartLive() {
     else   StopLive();
 }
 
-void OnBrowse() {
-    wchar_t file[MAX_PATH] = { 0 };
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = GetParent(g_profile);
-    ofn.lpstrFilter = L"Adrenalin profile (*.xml)\0*.xml\0All files (*.*)\0*.*\0";
-    ofn.lpstrFile = file;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    if (GetOpenFileNameW(&ofn)) SetWindowTextW(g_profile, file);
+// Creates a tick list's box and rows on a page. RefreshPickList places the rows
+// and sizes the box once the GPUs and displays are known.
+void BuildPickList(PickList& L, HWND page, int top, int width, const wchar_t* title, const wchar_t* dispHint) {
+    L.page = page;
+    L.top = top;
+    L.width = width;
+    L.group = MkGroup(page, title, M, top, width, SCHED_GROUP_BASE);
+    int y = top + 26;
+    for (int i = 0; i < SCHED_GPU_ROWS; ++i)
+        L.gpuBox[i] = Mk(L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX, 0,
+                         LBLX, y, width - 32, 22, page, L.idGpu + i, g_font);
+    y += 34;
+    L.dispLabel = Mk(L"STATIC", dispHint, SS_LEFT, 0, LBLX, y, width - 32, 20, page, -1, g_font);
+    y += 26;
+    for (int i = 0; i < SCHED_ROWS; ++i) {
+        L.dispBox[i] = Mk(L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX, 0,
+                          LBLX + 16, y, width - 64, 22, page, L.idDisp + i, g_font);
+        y += 26;
+    }
+}
+
+// Registers a control placed under a tick list's box, so that it slides when
+// the box grows or shrinks.
+HWND Below(PickList& L, HWND h) {
+    RECT r;
+    GetWindowRect(h, &r);
+    MapWindowPoints(nullptr, L.page, (POINT*)&r, 2);
+    L.below.push_back({ h, (int)r.left, (int)r.top });
+    return h;
 }
 
 // ---------------------------------------------------------------------------
@@ -1384,17 +1740,18 @@ void BuildUi(HWND w) {
     RECT rc; GetClientRect(w, &rc);
     const int GW = rc.right - 2 * M;   // group width
 
-    // ---- Tab strip: Tuning | Fan | Display | Schedule | Live ----
+    // ---- Tab strip: Tuning | Fan | Display | Profile | Schedule | Live ----
     g_tabs = Mk(L"SysTabControl32", L"", 0, 0, M, HEADER + 4, GW, TABH - 2, w, IDC_TABS, g_font);
     TCITEMW ti{}; ti.mask = TCIF_TEXT;
     ti.pszText = (LPWSTR)L"Tuning"; SendMessageW(g_tabs, TCM_INSERTITEMW, 0, (LPARAM)&ti);
     ti.pszText = (LPWSTR)L"Fan";    SendMessageW(g_tabs, TCM_INSERTITEMW, 1, (LPARAM)&ti);
     ti.pszText = (LPWSTR)L"Display"; SendMessageW(g_tabs, TCM_INSERTITEMW, 2, (LPARAM)&ti);
-    ti.pszText = (LPWSTR)L"Schedule"; SendMessageW(g_tabs, TCM_INSERTITEMW, 3, (LPARAM)&ti);
-    ti.pszText = (LPWSTR)L"Live";   SendMessageW(g_tabs, TCM_INSERTITEMW, 4, (LPARAM)&ti);
+    ti.pszText = (LPWSTR)L"Profile"; SendMessageW(g_tabs, TCM_INSERTITEMW, 3, (LPARAM)&ti);
+    ti.pszText = (LPWSTR)L"Schedule"; SendMessageW(g_tabs, TCM_INSERTITEMW, 4, (LPARAM)&ti);
+    ti.pszText = (LPWSTR)L"Live";   SendMessageW(g_tabs, TCM_INSERTITEMW, 5, (LPARAM)&ti);
 
     // ---- Containers. Tuning/Fan share the settings rect and sit above the
-    // shared Apply bar; Display, Schedule and Live span both. ----
+    // shared Apply bar; Display, Profile, Schedule and Live span both. ----
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     auto page = [&](int top, int height, bool visible) {
         return CreateWindowExW(0, L"RadTunePage", L"", WS_CHILD | WS_CLIPSIBLINGS | (visible ? WS_VISIBLE : 0),
@@ -1406,27 +1763,15 @@ void BuildUi(HWND w) {
     g_pageLive   = page(CONTENT_TOP, SETTINGS_H + ACTIONS_H, false);
     g_pageDisplay = page(CONTENT_TOP, SETTINGS_H + ACTIONS_H, false);   // own Apply
     g_pageAuto    = page(CONTENT_TOP, SETTINGS_H + ACTIONS_H, false);
+    g_pageProfile = page(CONTENT_TOP, SETTINGS_H + ACTIONS_H, false);
 
     // Everything below is positioned relative to its container, not the window.
     HWND p = g_pageTuning;
 
     // ---- Tuning page ----
     int gy = 6;
-    MkGroup(p, L" GPU tuning ", M, gy, GW, 338);
+    MkGroup(p, L" GPU tuning ", M, gy, GW, 248);
     int y = gy + 24;
-    MkLabel(p, L"Source", LBLX, y + 4, FLDX - LBLX - 8);
-    g_source = MkCombo(p, IDC_SOURCE, FLDX, y, 300, { L"Manual tuning  (-set)", L"Load profile  (-load)" });
-    y += 32;
-
-    // Right under Source: it is the input for the "Load profile" source.
-    MkLabel(p, L"Profile .xml", LBLX, y + 4, FLDX - LBLX - 8);
-    g_profile = MkEdit(p, IDC_PROFILE, FLDX, y, GW - (FLDX - M) - 120);
-    g_browse = MkButton(p, IDC_BROWSE, L"Browse...", M + GW - 104, y - 1, 88, 26);
-    y += 28;
-    g_skipFan = Mk(L"BUTTON", L"Leave the fan curve as it is  (do not load it from the profile)",
-                   WS_TABSTOP | BS_AUTOCHECKBOX, 0, FLDX, y, GW - (FLDX - M) - 16, 22, p, IDC_SKIPFAN, g_font);
-    y += 30;
-
     // Device list is filled at startup from "-gpus"; the CLI takes the index.
     MkLabel(p, L"GPU", LBLX, y + 4, FLDX - LBLX - 8);
     g_gpu = MkCombo(p, IDC_GPU, FLDX, y, 230, { });
@@ -1484,50 +1829,40 @@ void BuildUi(HWND w) {
 
     // ---- Schedule page: the ONE scheduled task and everything it re-applies ----
     HWND au = g_pageAuto;
-    // Rows are placed, and the box sized, by RefreshSchedList once the GPUs and
-    // displays are known; this is only the starting layout.
-    g_schedTop = gy;
-    g_schedW = GW;
-    g_schedGroup = MkGroup(au, L" What the schedule re-applies ", M, gy, GW, SCHED_GROUP_BASE);
-    y = gy + 26;
-    for (int i = 0; i < SCHED_GPU_ROWS; ++i)
-        g_schedGpuBox[i] = Mk(L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX, 0,
-                              LBLX, y, GW - 32, 22, au, IDC_SCHED_GPU + i, g_font);
-    y += 34;
-    g_schedDispLabel = Mk(L"STATIC", L"Displays - a ticked one gets back what it is set to when you press Create schedule:",
-                          SS_LEFT, 0, LBLX, y, GW - 32, 20, au, -1, g_font);
-    y += 26;
-    for (int i = 0; i < SCHED_ROWS; ++i) {
-        g_schedDispBox[i] = Mk(L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX, 0,
-                               LBLX + 16, y, GW - 64, 22, au, IDC_SCHED_DISP + i, g_font);
-        y += 26;
-    }
-
-    // Everything below the box is remembered with its position, so that it can
-    // slide when the box grows or shrinks.
-    auto when = [&](HWND h) {
-        RECT r;
-        GetWindowRect(h, &r);
-        MapWindowPoints(nullptr, au, (POINT*)&r, 2);
-        g_whenCtls.push_back({ h, (int)r.left, (int)r.top });
-        return h;
-    };
+    BuildPickList(g_sched, au, gy, GW, L" What the schedule re-applies ",
+                  L"Displays - a ticked one gets back what it is set to when you press Create schedule:");
     const int wy = gy + SCHED_GROUP_BASE + 10;
-    when(MkGroup(au, L" When (Task Scheduler) ", M, wy, GW, 104));
+    Below(g_sched, MkGroup(au, L" When (Task Scheduler) ", M, wy, GW, 104));
     int ty = wy + 26;
-    when(MkLabel(au, L"Trigger", LBLX, ty + 4, 55));
-    g_trigger = when(MkCombo(au, IDC_TRIGGER, 92, ty, 110, { L"logon", L"startup", L"daily" }));
-    when(MkLabel(au, L"Time (daily)", 224, ty + 4, 80));
-    g_time = when(MkEdit(au, IDC_TIME, 312, ty, 70));
+    Below(g_sched, MkLabel(au, L"Trigger", LBLX, ty + 4, 55));
+    g_trigger = Below(g_sched, MkCombo(au, IDC_TRIGGER, 92, ty, 110, { L"logon", L"startup", L"daily" }));
+    Below(g_sched, MkLabel(au, L"Time (daily)", 224, ty + 4, 80));
+    g_time = Below(g_sched, MkEdit(au, IDC_TIME, 312, ty, 70));
     SetWindowTextW(g_time, L"09:00");
     ty += 36;
-    when(MkButton(au, IDC_SCHEDULE, L"Create schedule", LBLX,       ty, 170, 28));
-    when(MkButton(au, IDC_STATUS,   L"Show status",     LBLX + 182, ty, 140, 28));
-    when(MkButton(au, IDC_REMOVE,   L"Remove schedule", LBLX + 330, ty, 170, 28));
-    g_autoStatus = when(Mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, M, wy + 104 + 12, GW, 20, au, -1, g_font));
-    when(Mk(L"STATIC", L"There is one RadTune task. Creating the schedule again replaces it with what is "
-                       L"ticked here. A GPU or display that is not there when the task runs is skipped.",
-            SS_LEFT, 0, M, wy + 104 + 40, GW, 36, au, -1, g_font));
+    Below(g_sched, MkButton(au, IDC_SCHEDULE, L"Create schedule", LBLX,       ty, 170, 28));
+    Below(g_sched, MkButton(au, IDC_STATUS,   L"Show status",     LBLX + 182, ty, 140, 28));
+    Below(g_sched, MkButton(au, IDC_REMOVE,   L"Remove schedule", LBLX + 330, ty, 170, 28));
+    g_autoStatus = Below(g_sched, Mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, M, wy + 104 + 12, GW, 20, au, -1, g_font));
+    Below(g_sched, Mk(L"STATIC", L"There is one RadTune task. Creating the schedule again replaces it with what is "
+                                 L"ticked here. A GPU or display that is not there when the task runs is skipped.",
+                      SS_LEFT, 0, M, wy + 104 + 40, GW, 36, au, -1, g_font));
+
+    // ---- Profile page: save what is ticked to a file, or load a file ----
+    HWND pf = g_pageProfile;
+    BuildPickList(g_prof, pf, gy, GW, L" Save: what the profile holds ",
+                  L"Displays - a ticked one is saved with what it is set to right now:");
+    const int saveY = gy + SCHED_GROUP_BASE + 10;
+    Below(g_prof, MkButton(pf, IDC_PROF_SAVE, L"Save profile...", M, saveY, 200, 30));
+    const int ly = saveY + 30 + 14;
+    Below(g_prof, MkGroup(pf, L" Load a profile ", M, ly, GW, 132));
+    Below(g_prof, MkButton(pf, IDC_PROF_LOAD, L"Load profile...", LBLX, ly + 26, 200, 28));
+    g_skipFan = Below(g_prof, Mk(L"BUTTON", L"Leave the fan curve as it is  (do not load it from the profile)",
+                                 WS_TABSTOP | BS_AUTOCHECKBOX, 0, LBLX, ly + 62, GW - 32, 22, pf, IDC_SKIPFAN, g_font));
+    Below(g_prof, Mk(L"STATIC", L"Opens a RadTune profile (.radtune) or one exported from AMD Adrenalin (.xml). "
+                                L"Its GPU values go into the Tuning and Fan tabs and are not applied until you press Apply now.",
+                     SS_LEFT, 0, LBLX, ly + 88, GW - 32, 36, pf, -1, g_font));
+    g_profStatus = Below(g_prof, Mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, M, ly + 132 + 10, GW, 20, pf, -1, g_font));
 
     // ---- Display page. Empty and disabled until -getdisplay answers (first
     // time the tab is opened): ranges and supported values are per display. ----
@@ -1578,8 +1913,8 @@ void BuildUi(HWND w) {
                 g_pageLive, IDC_LIVE, g_mono);
 
     LoadSettings();
-    UpdateSourceState();
-    RefreshSchedList();
+    UpdateFieldState();
+    RefreshPickLists();
 }
 
 void PaintHeader(HWND w, HDC hdc) {
@@ -1703,20 +2038,21 @@ LRESULT CALLBACK WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NOTIFY: {
         auto* nm = (LPNMHDR)lp;
         if (nm->idFrom == IDC_TABS && nm->code == TCN_SELCHANGE) {
-            // 0 Tuning, 1 Fan, 2 Display, 3 Schedule, 4 Live
+            // 0 Tuning, 1 Fan, 2 Display, 3 Profile, 4 Schedule, 5 Live
             const int sel = (int)SendMessageW(g_tabs, TCM_GETCURSEL, 0, 0);
             ShowWindow(g_pageTuning,  sel == 0 ? SW_SHOW : SW_HIDE);
             ShowWindow(g_pageFan,     sel == 1 ? SW_SHOW : SW_HIDE);
             ShowWindow(g_actions,     sel <= 1 ? SW_SHOW : SW_HIDE);
             ShowWindow(g_pageDisplay, sel == 2 ? SW_SHOW : SW_HIDE);
-            ShowWindow(g_pageAuto,    sel == 3 ? SW_SHOW : SW_HIDE);
-            ShowWindow(g_pageLive,    sel == 4 ? SW_SHOW : SW_HIDE);
+            ShowWindow(g_pageProfile, sel == 3 ? SW_SHOW : SW_HIDE);
+            ShowWindow(g_pageAuto,    sel == 4 ? SW_SHOW : SW_HIDE);
+            ShowWindow(g_pageLive,    sel == 5 ? SW_SHOW : SW_HIDE);
             // Only stream while the Live tab is actually on screen.
-            if (sel == 4) StartLive(); else StopLive();
+            if (sel == 5) StartLive(); else StopLive();
             // First visit: load the displays. Later visits keep what is shown,
-            // including sliders moved but not applied yet. The Schedule tab
-            // needs the same read for its list of displays.
-            if ((sel == 2 && !g_dispLoaded) || (sel == 3 && !g_dispNamesKnown)) OnReadDisplay();
+            // including sliders moved but not applied yet. The Profile and
+            // Schedule tabs need the same read for their lists of displays.
+            if ((sel == 2 && !g_dispLoaded) || ((sel == 3 || sel == 4) && !g_dispNamesKnown)) OnReadDisplay();
             return 0;
         }
         break;
@@ -1726,13 +2062,10 @@ LRESULT CALLBACK WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if ((HWND)lp == c.bar) { UpdateDispLabel(c); break; }
         return 0;
     case WM_COMMAND:
-        if (LOWORD(wp) >= IDC_SCHED_DISP && LOWORD(wp) < IDC_SCHED_DISP + SCHED_ROWS) {
-            OnToggleSchedDisplay(LOWORD(wp) - IDC_SCHED_DISP);
-            return 0;
-        }
-        if (LOWORD(wp) >= IDC_SCHED_GPU && LOWORD(wp) < IDC_SCHED_GPU + SCHED_GPU_ROWS) {
-            OnToggleSchedGpu(LOWORD(wp) - IDC_SCHED_GPU);
-            return 0;
+        for (PickList* L : { &g_sched, &g_prof }) {
+            const int id = LOWORD(wp);
+            if (id >= L->idDisp && id < L->idDisp + SCHED_ROWS) { OnTogglePick(*L, false, id - L->idDisp); return 0; }
+            if (id >= L->idGpu && id < L->idGpu + SCHED_GPU_ROWS) { OnTogglePick(*L, true, id - L->idGpu); return 0; }
         }
         switch (LOWORD(wp)) {
         case IDC_DISPLAY:
@@ -1741,12 +2074,11 @@ LRESULT CALLBACK WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case IDC_DISP_READ:  OnReadDisplay();  return 0;
         case IDC_DISP_APPLY: OnApplyDisplay(); return 0;
-        case IDC_SOURCE: if (HIWORD(wp) == CBN_SELCHANGE) UpdateSourceState(); return 0;
         case IDC_GPU:
             // Switching card: re-read its tuning, and re-point a running stream.
             if (HIWORD(wp) == CBN_SELCHANGE) {
                 if (g_liveProc) { StopLive(); StartLive(); }
-                RefreshSchedList();   // the Schedule tab says which card the form is about
+                RefreshPickLists();   // the tick lists say which card the form is about
                 OnReadGpu();
             }
             return 0;
@@ -1755,7 +2087,8 @@ LRESULT CALLBACK WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_SCHEDULE: OnSchedule(); return 0;
         case IDC_STATUS:   StartRun(RUN_SHOW, L"-schedule status"); return 0;
         case IDC_REMOVE:   StartRun(RUN_SHOW, L"-schedule remove"); return 0;
-        case IDC_BROWSE:   OnBrowse();   return 0;
+        case IDC_PROF_SAVE: OnSaveProfile(); return 0;
+        case IDC_PROF_LOAD: OnLoadProfile(); return 0;
         }
         return 0;
     case WM_DESTROY:

@@ -28,11 +28,14 @@ RadTune -set gpu=0 volt=-50 gpu=1 volt=-30           # several GPUs: gpu= opens 
 RadTune -set fancurve=30:15,50:32,62:49,74:66,83:100 # fan curve, temp C : speed % (RDNA4: 5 points)
 RadTune -displays                                    # displays with current color values + ranges (read-only)
 RadTune -set display=0 colortemp=5500 display=1 colortemp=6500   # per-DISPLAY color; display=N|NAME|all opens a group, repeatable
-RadTune -getdisplay display=N|all                    # machine-readable display values (GUI Display / Schedule tabs)
+RadTune -getdisplay display=N|all                    # machine-readable display values (GUI Display / Profile / Schedule tabs)
 RadTune -set display=1 colordepth=10 pixelformat=rgb # video signal; console asks Y within 15 s or restores (confirm=0 skips)
 RadTune -monitor gpu=0 [watch=1000]                  # live telemetry (real clocks/temps/fan/power)
 RadTune -load "C:\profile.xml" [gpu=N] [fancurve=skip]  # apply an Adrenalin XML profile (volt, power, core clocks, VRAM, fan curve)
 RadTune -load "C:\profile.xml" gpu=0 gpu=1 volt=-30    # profile on the FIRST gpu=, plain values for the others
+RadTune -saveprofile "C:\my.radtune" -set gpu=0 volt=-50 display=0 colortemp=6500   # RadTune profile: -set arguments, one per line
+RadTune -load "C:\my.radtune" [fancurve=skip] [more -set arguments]   # apply it (kind of profile detected by content)
+RadTune -readprofile "C:\profile.xml|my.radtune" [fancurve=skip]     # what a profile asks for, as -set arguments; applies nothing (GUI Profile tab)
 RadTune -schedule logon -set core=-100 volt=-50      # auto-apply via Task Scheduler (run elevated once)
 RadTune -schedule status | remove
 ```
