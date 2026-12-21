@@ -3,7 +3,10 @@
 All notable changes to RadTune are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.6.0] - 2026-12-21
+
+Display settings, several GPUs and displays in one command, RadTune's own
+profile files, and a GUI reorganised around Display, Profile and Schedule tabs.
 
 ### Added
 - **Display color settings** (#1). `-set display=N|all` with `colortemp=` (K),
