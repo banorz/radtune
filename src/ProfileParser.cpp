@@ -89,6 +89,18 @@ std::vector<std::pair<int, int>> GPUProfile::FanCurvePoints() const {
     return curve;
 }
 
+std::optional<int> GPUProfile::CoreClock(int stateId) const {
+    const auto v = StateValue(ProfileFeature::CoreClock, stateId);
+    return v && *v != 0 ? v : std::nullopt;
+}
+
+std::optional<int> GPUProfile::VramMax() const {
+    const auto f = features.find(ProfileFeature::VramMax);
+    if (f == features.end() || !f->second.enabled) return std::nullopt;
+    const auto v = StateValue(ProfileFeature::VramMax, 0);
+    return v && *v != 0 ? v : std::nullopt;
+}
+
 std::string ProfileParser::GetAttribute(const std::string& tagBody, const std::string& attrName) {
     size_t attrPos = tagBody.find(attrName + "=\"");
     if (attrPos == std::string::npos) return "";

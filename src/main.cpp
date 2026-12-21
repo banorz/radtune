@@ -734,6 +734,20 @@ ApplyResult LoadProfileOnGpu(IADLXGPUPtr gpu, IADLXGPUTuningServicesPtr tuningSe
     if ((q.powerLimit = profile.StateValue(ProfileFeature::PowerLimit, 0)))
         std::cout << " -> Found ID 3 (Power Limit): " << *q.powerLimit << std::endl;
 
+    // Core clocks (FEATURE 26) and VRAM max (FEATURE 5), reported missing in #13
+    // once the fan curve loaded. Both go through ApplySettings like -set, so the
+    // card's own range and the read-back decide. A 0 clock means "never set" and
+    // is left alone; so is the VRAM value of a profile with VRAM tuning off.
+    if ((q.coreMax = profile.CoreClock(ProfileFeature::CoreMaxState)))
+        std::cout << " -> Found ID 26 (Core max): " << *q.coreMax << std::endl;
+    if ((q.coreMin = profile.CoreClock(ProfileFeature::CoreMinState)))
+        std::cout << " -> Found ID 26 (Core min): " << *q.coreMin << std::endl;
+    if ((q.vramMax = profile.VramMax()))
+        std::cout << " -> Found ID 5 (VRAM max): " << *q.vramMax << std::endl;
+    else if (const auto stock = profile.StateValue(ProfileFeature::VramMax, 0))
+        std::cout << " [i] ID 5 (VRAM max): " << *stock
+                  << " left alone - VRAM tuning is off in this profile." << std::endl;
+
     // Issue #13: the curve used to be silently dropped. Every export seen carries
     // FEATURE 22 - even a stock one, and no flag tells whether manual fan control
     // was on - so the curve is applied unless the user opts out with
@@ -751,6 +765,7 @@ ApplyResult LoadProfileOnGpu(IADLXGPUPtr gpu, IADLXGPUTuningServicesPtr tuningSe
     std::string ignored;
     for (const auto& [id, feat] : profile.features) {
         if (id == ProfileFeature::Voltage || id == ProfileFeature::PowerLimit ||
+            id == ProfileFeature::CoreClock || id == ProfileFeature::VramMax ||
             (id == ProfileFeature::FanCurve && !curve.empty()))
             continue;
         ignored += (ignored.empty() ? "" : ", ") + std::to_string(id);
