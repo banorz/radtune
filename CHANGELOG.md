@@ -3,7 +3,9 @@
 All notable changes to RadTune are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.5.0] - 2026-12-21
+
+`-load` now applies the core clocks and VRAM frequency of an Adrenalin profile.
 
 ### Added
 - **`-load` applies the core clocks and VRAM frequency of the profile** (follow-up
