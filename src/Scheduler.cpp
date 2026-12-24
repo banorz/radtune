@@ -6,7 +6,6 @@
 #include <sstream>
 #include <cstdlib>
 #include <cstdio>
-#include <cstring>
 
 namespace {
 
@@ -200,11 +199,11 @@ void StopWatchdog() {
 // max=N and interval=S, the watchdog's own options. RadTuneWatch.exe checks
 // them again; refusing them here puts the error where the user is looking.
 bool CheckWatchdogOption(const std::string& opt, std::string& error) {
-    struct Opt { const char* key; int lo, hi; };
+    struct Opt { std::string key; int lo, hi; };
     static const Opt kOpts[] = { { "max=", 1, 99 }, { "interval=", 5, 3600 } };
     for (const Opt& o : kOpts) {
         if (opt.rfind(o.key, 0) != 0) continue;
-        const std::string v = opt.substr(std::strlen(o.key));
+        const std::string v = opt.substr(o.key.size());
         int n = -1;
         try {
             size_t used = 0;

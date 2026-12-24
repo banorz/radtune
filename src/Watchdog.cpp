@@ -41,8 +41,13 @@
 
 #include <windows.h>
 #include <shellapi.h>
+#include <atomic>
 #include <ctime>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -53,7 +58,7 @@ constexpr wchar_t kRegKey[]    = L"Software\\RadTune";
 constexpr wchar_t kTitle[]     = L"RadTune watchdog";
 
 constexpr UINT WM_APP_TRAY = WM_APP + 1;   // notification-area icon: lParam = mouse message
-constexpr UINT WM_APP_DONE = WM_APP + 2;   // a RadTune.exe run ended: wParam = Job, lParam = Result*
+constexpr UINT WM_APP_DONE = WM_APP + 2;   // a RadTune.exe run ended: its Result is in g_results
 
 constexpr UINT_PTR TIMER_POLL = 1, TIMER_CONFIRM = 2, TIMER_TRAY = 3, TIMER_RETRY = 4, TIMER_RESUME = 5;
 
@@ -75,13 +80,9 @@ struct Config {
 };
 
 struct Result {
+    Job job = JOB_START;
     int code = -1;
     std::string output;
-};
-
-struct JobArgs {
-    Job job;
-    std::wstring args;
 };
 
 Config g_cfg;
@@ -104,6 +105,12 @@ int g_startTries = 0;
 time_t g_lastApply = 0;
 std::vector<time_t> g_history;
 std::wstring g_pauseWhy, g_last;
+
+// Finished runs, handed from the worker thread to the window: the worker adds
+// one and posts WM_APP_DONE, the window takes it out.
+std::mutex g_resultsLock;
+std::deque<Result> g_results;
+std::atomic<bool> g_workerActive{ false };   // so that Quit can let a run in flight finish
 
 // ---- small helpers -------------------------------------------------------------
 
@@ -265,26 +272,29 @@ int RunRadTune(const std::wstring& args, std::string& output) {
     return (int)code;
 }
 
-DWORD WINAPI Worker(LPVOID param) {
-    JobArgs* job = (JobArgs*)param;
-    Result* res = new Result;
-    res->code = RunRadTune(job->args, res->output);
-    if (!PostMessageW(g_wnd, WM_APP_DONE, (WPARAM)job->job, (LPARAM)res)) delete res;
-    delete job;
-    return 0;
-}
-
+// One run at a time (g_busy), on its own thread so the icon's menu stays alive
+// while RadTune.exe works.
 void StartJob(Job job) {
+    std::wstring args = g_cfg.command;
+    if (job == JOB_VERIFY || job == JOB_CHECK) args += L" onreset=check";
+    else if (job == JOB_REAPPLY) args += L" onreset=apply";
     g_busy = true;
-    JobArgs* args = new JobArgs{ job, g_cfg.command };
-    if (job == JOB_VERIFY || job == JOB_CHECK) args->args += L" onreset=check";
-    else if (job == JOB_REAPPLY) args->args += L" onreset=apply";
-    const HANDLE thread = CreateThread(nullptr, 0, Worker, args, 0, nullptr);
-    if (thread) {
-        CloseHandle(thread);
-    } else {
-        delete args;
-        g_busy = false;
+    g_workerActive = true;
+    try {
+        std::thread([job, args] {
+            Result res;
+            res.job = job;
+            res.code = RunRadTune(args, res.output);
+            {
+                const std::lock_guard<std::mutex> lock(g_resultsLock);
+                g_results.push_back(std::move(res));
+            }
+            PostMessageW(g_wnd, WM_APP_DONE, 0, 0);
+            g_workerActive = false;
+        }).detach();
+    } catch (const std::system_error&) {
+        g_workerActive = false;
+        g_busy = false;   // no thread: the next poll tries again
     }
 }
 
@@ -407,11 +417,18 @@ void Begin(bool automatic) {
     StartJob(JOB_START);
 }
 
-void OnDone(Job job, Result* res) {
+void OnDone() {
+    Result res;
+    {
+        const std::lock_guard<std::mutex> lock(g_resultsLock);
+        if (g_results.empty()) return;
+        res = std::move(g_results.front());
+        g_results.pop_front();
+    }
     g_busy = false;
-    const std::string out = CleanOutput(res->output);
-    const int code = res->code;
-    delete res;
+    const Job job = res.job;
+    const int code = res.code;
+    const std::string out = CleanOutput(res.output);
 
     const Factory f = ParseFactory(out);
     const bool driverDown = out.find("ADLX Initialization failed") != std::string::npos;
@@ -419,7 +436,8 @@ void OnDone(Job job, Result* res) {
     switch (job) {
     case JOB_START:
         if (g_state != ST_START) break;   // paused meanwhile
-        if (driverDown && ++g_startTries <= START_RETRIES) {
+        if (driverDown && g_startTries < START_RETRIES) {
+            ++g_startTries;
             Log(L"The AMD driver is not answering yet - trying again in 10 s.");
             SetTimer(g_wnd, TIMER_RETRY, 10000, nullptr);
             return;
@@ -580,7 +598,7 @@ LRESULT CALLBACK WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (lp == WM_RBUTTONUP || lp == WM_LBUTTONUP || lp == WM_CONTEXTMENU) ShowMenu();
         return 0;
     case WM_APP_DONE:
-        OnDone((Job)wp, (Result*)lp);
+        OnDone();
         return 0;
     case WM_TIMER:
         switch (wp) {
@@ -629,8 +647,8 @@ LRESULT CALLBACK WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 
 // ---- command line --------------------------------------------------------------------
 
-bool ParseOption(const std::wstring& tok, const wchar_t* key, int lo, int hi, int& dst, bool& bad) {
-    const size_t n = wcslen(key);
+bool ParseOption(const std::wstring& tok, std::wstring_view key, int lo, int hi, int& dst, bool& bad) {
+    const size_t n = key.size();
     if (tok.compare(0, n, key) != 0) return false;
     wchar_t* end = nullptr;
     const long v = wcstol(tok.c_str() + n, &end, 10);
@@ -774,6 +792,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    // A run still in flight (Quit during an apply) gets a moment to end, rather
+    // than being cut off halfway through writing settings.
+    for (int i = 0; i < 200 && g_workerActive; ++i) Sleep(50);
     CloseHandle(mutex);
     return 0;
 }
