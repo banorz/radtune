@@ -3,7 +3,10 @@
 All notable changes to RadTune are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.7.0] - 2026-12-24
+
+A watchdog that puts the tuning back when the AMD driver resets it, a command
+to reset the tuning to factory settings, and an MIT license.
 
 ### Added
 - **Watchdog.** `-schedule watchdog [max=N] [interval=seconds] <-set ...|-load ...>`
