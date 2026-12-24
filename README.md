@@ -2,6 +2,8 @@
 
 A lightweight command-line tool to tune AMD GPU parameters using the AMD ADLX SDK. It allows for quick overclocking, undervolting, and power limit adjustments, as well as loading tuning profiles from XML files.
 
+> **Use at your own risk.** RadTune changes clock, voltage, power and fan settings of your GPU. It only writes values the AMD driver accepts for your card, but an overclock or undervolt can still make a system unstable, crash it or lose unsaved work, and a fan curve that is too low can let the card run hot. RadTune is not affiliated with or endorsed by AMD. It comes with no warranty: you are responsible for the values you apply.
+
 ## Features
 
 - **Query GPU Info**: List all detected AMD GPUs, their VRAM size, type, and current tuning settings.
