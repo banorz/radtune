@@ -82,5 +82,5 @@ The four exes **must stay in one folder**: the GUI and the watchdog look for `Ra
 
 1. Version is set in [CMakeLists.txt](../CMakeLists.txt) (`project(RadTune VERSION x.y.z)`); move the `[Unreleased]` CHANGELOG section under that version.
 2. Merge to `main`, then build **from `main`** with a clean `build/`.
-3. Zip `RadTune.exe`, `RadTuneGUI.exe`, `RadTuneTask.exe`, `RadTuneWatch.exe`, `README.md`, `CHANGELOG.md` as `RadTune-vX.Y.Z-win-x64.zip`.
+3. Zip `RadTune.exe`, `RadTuneGUI.exe`, `RadTuneTask.exe`, `RadTuneWatch.exe`, `README.md`, `CHANGELOG.md`, `LICENSE` as `RadTune-vX.Y.Z-win-x64.zip` (the MIT license asks for its text to travel with every copy).
 4. `git tag -a vX.Y.Z` + push, then `gh release create vX.Y.Z` with the zip (labelled *recommended*) plus the loose exes — the GUI's label must say it needs `RadTune.exe` alongside.

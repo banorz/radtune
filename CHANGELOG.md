@@ -25,6 +25,10 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 - **GUI: Watchdog on the Schedule tab** - a box that schedules the watchdog
   instead of the one-shot task, with the number of re-applies allowed.
 
+- **MIT License** (`LICENSE`) for RadTune's own code, and a use-at-your-own-risk
+  notice at the top of the README. AMD's ADLX SDK and the files taken from its
+  samples stay under AMD's license.
+
 ### Changed
 - The release is now four executables: `RadTuneWatch.exe` joins `RadTune.exe`,
   `RadTuneGUI.exe` and `RadTuneTask.exe`. Keep them in one folder.

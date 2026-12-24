@@ -337,7 +337,10 @@ The recommended way is the one-line `-schedule` command documented above — it 
 - `CMakeLists.txt`: Build configuration.
 - `build.bat`: Windows one-click build script.
 - `.gitignore`: Excludes build artifacts and local settings.
+- `LICENSE`: MIT License (RadTune's own code).
 
 ## License
 
-This project is for educational/demonstration purposes. AMD ADLX SDK is subject to AMD's license terms.
+RadTune is released under the [MIT License](LICENSE).
+
+That license does not cover AMD's code: the ADLX SDK in `adlx_sdk/` (a git submodule) and the three files taken from its samples - `src/ADLXHelper.h`, `src/ADLXHelper.cpp` and `src/WinAPIs.cpp` - are copyright Advanced Micro Devices, Inc. and stay under the ADLX SDK License Agreement that ships with the SDK.
