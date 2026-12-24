@@ -38,5 +38,5 @@ if %ERRORLEVEL% NEQ 0 (
     exit /b %ERRORLEVEL%
 )
 
-echo [+] Build successful! Output: %BUILD_DIR%\Release\RadTune.exe, RadTuneGUI.exe and RadTuneTask.exe
+echo [+] Build successful! Output: %BUILD_DIR%\Release\RadTune.exe, RadTuneGUI.exe, RadTuneTask.exe and RadTuneWatch.exe
 endlocal

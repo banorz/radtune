@@ -6,7 +6,7 @@ C++17 CLI tool built on the **AMD ADLX SDK** that tunes Radeon GPUs (overclock /
 
 - [architecture.md](architecture.md) — stack, repo layout, CLI dispatch flow, module responsibilities, tuning value conventions.
 - [deploy.md](deploy.md) — build & distribution, prerequisites, the ADLX SDK gotcha, runtime/elevation gotchas.
-- [automation.md](automation.md) — the domain: why RadTune exists (the reset problem), the `-schedule` verb internals, and the automation roadmap (GUI, anti-reset watchdog).
+- [automation.md](automation.md) — the domain: why RadTune exists (the reset problem), the `-schedule` verb internals, the anti-reset watchdog (`RadTuneWatch.exe`) and the roadmap.
 
 ## Quick facts
 
@@ -19,7 +19,7 @@ C++17 CLI tool built on the **AMD ADLX SDK** that tunes Radeon GPUs (overclock /
 ## Most frequent commands
 
 ```bash
-build.bat                                            # configure + build (VS, x64) -> build/Release/{RadTune,RadTuneGUI,RadTuneTask}.exe
+build.bat                                            # configure + build (VS, x64) -> build/Release/{RadTune,RadTuneGUI,RadTuneTask,RadTuneWatch}.exe
 
 RadTuneGUI.exe                                       # optional GUI frontend (shells out to RadTune.exe next to it)
 RadTune -list                                        # GPUs, current tuning, valid RANGES and what the card supports
@@ -37,7 +37,10 @@ RadTune -saveprofile "C:\my.radtune" -set gpu=0 volt=-50 display=0 colortemp=650
 RadTune -load "C:\my.radtune" [fancurve=skip] [more -set arguments]   # apply it (kind of profile detected by content)
 RadTune -readprofile "C:\profile.xml|my.radtune" [fancurve=skip]     # what a profile asks for, as -set arguments; applies nothing (GUI Profile tab)
 RadTune -schedule logon -set core=-100 volt=-50      # auto-apply via Task Scheduler (run elevated once)
-RadTune -schedule status | remove
+RadTune -schedule watchdog max=3 -set volt=-50       # logon + notification-area watchdog: re-applies the GPU part after a driver reset
+RadTune -schedule status | remove                    # remove also stops a running watchdog
+RadTune -reset [gpu=N]                               # GPU tuning back to factory settings (how to try the watchdog)
+RadTune -set gpu=0 volt=-50 onreset=check            # prints gpu0.factory=1|0 and applies nothing (what the watchdog polls)
 ```
 
 ## Troubleshooting flowchart
@@ -53,4 +56,6 @@ When the user reports X, check in this order:
 - **"Nothing applied - fix the arguments above"** → a typo or bad value in `-set`; RadTune now refuses the whole command instead of silently skipping the unknown part.
 - **Build fails on `#include "IGPUManual*.h"`** → `adlx_sdk/SDK/Include` is empty; the SDK wasn't downloaded. See [deploy.md](deploy.md).
 - **`-schedule` fails ("schtasks failed / access denied")** → not run from an elevated console; creating a highest-privileges task needs admin. See [automation.md](automation.md).
-- **Settings reset after a reboot / mid-game crash** → this is the core problem RadTune addresses; point the user to `-schedule` (logon/startup) and the planned watchdog in [automation.md](automation.md).
+- **Settings reset after a reboot / mid-game crash** → this is the core problem RadTune addresses; `-schedule logon|startup` covers the reboot, `-schedule watchdog` the reset in mid-session. See [automation.md](automation.md).
+- **The watchdog did not re-apply** → check in this order: 1) its log, `%LOCALAPPDATA%\RadTune\watchdog.log` (menu → Open log); 2) the icon's menu, first line: *Paused* (limit reached, or *No* answered after an unclean shutdown → Restart), *Not watching: the tuning reads as factory settings* (the scheduled values equal the defaults, or the apply failed), *Nothing to watch* (the command has display settings only); 3) `RadTune -set <same command> onreset=check` — `gpuN.factory=0` means the card is not at factory settings, which the watchdog never touches (a value changed by hand, or a partial reset).
+- **The watchdog asks "Apply the tuning now?" at logon** → the registry value `HKCU\Software\RadTune\watchrunning` was still `1`: the previous session ended without a logoff/shutdown, or the process was killed. By design.

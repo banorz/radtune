@@ -71,4 +71,14 @@ if(WIN32)
     # startup task doesn't flash a console window (RadTune.exe is a console
     # program). Runs RadTune.exe hidden and returns its exit code. No ADLX.
     add_executable(RadTuneTask WIN32 src/TaskLauncher.cpp)
+
+    # RadTuneWatch - the watchdog "-schedule watchdog" runs at logon: applies the
+    # scheduled command, then sits in the notification area and re-applies the
+    # GPU part when the driver resets the tuning. Shells out to RadTune.exe like
+    # the GUI does. No ADLX.
+    add_executable(RadTuneWatch WIN32
+        src/Watchdog.cpp
+        gui/RadTuneWatch.rc
+    )
+    target_link_libraries(RadTuneWatch PRIVATE User32 Shell32 Advapi32)
 endif()

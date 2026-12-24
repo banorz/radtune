@@ -3,6 +3,34 @@
 All notable changes to RadTune are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Watchdog.** `-schedule watchdog [max=N] [interval=seconds] <-set ...|-load ...>`
+  schedules `RadTuneWatch.exe` at logon instead of a one-shot apply. It runs
+  the command once, then stays in the notification area and re-applies the GPU
+  tuning and fan part when the AMD driver has put the card back to factory
+  settings (a driver timeout, a driver update, a resume). It reacts only to
+  factory settings, so values changed by hand are left alone; it re-applies at
+  most `max` times (default 3; re-applies of the last hour still count after a
+  restart) and then leaves the card at factory settings; and after a session
+  that did not end cleanly it asks before applying anything. Its icon's menu
+  has Pause/Resume, Restart, Open log and Quit. It starts as soon as the
+  schedule is created; `-schedule remove` stops it.
+- **`-reset [gpu=N]`** puts the GPU tuning back to factory settings.
+- **`onreset=check|apply`** after `-set` / `-load` (what the watchdog uses):
+  `check` prints `gpuN.factory=1|0|unknown` for every GPU the command tunes and
+  applies nothing; `apply` applies the GPU groups only to cards that are at
+  factory settings. Display settings are left out in both.
+- **GUI: Watchdog on the Schedule tab** - a box that schedules the watchdog
+  instead of the one-shot task, with the number of re-applies allowed.
+
+### Changed
+- The release is now four executables: `RadTuneWatch.exe` joins `RadTune.exe`,
+  `RadTuneGUI.exe` and `RadTuneTask.exe`. Keep them in one folder.
+- Creating or removing a schedule stops a running watchdog, since it holds the
+  command of the task that was just replaced.
+
 ## [1.6.0] - 2026-12-21
 
 Display settings, several GPUs and displays in one command, RadTune's own

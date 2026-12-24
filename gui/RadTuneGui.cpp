@@ -47,6 +47,7 @@ enum : int {
     IDC_FANMIN, IDC_FANTARGET, IDC_ACOUSTIC,
     IDC_DISPLAY, IDC_DISP_READ, IDC_DISP_APPLY, IDC_DISP_DEPTH, IDC_DISP_FORMAT,
     IDC_KEEP, IDC_REVERT, IDC_SKIPFAN, IDC_PROF_SAVE, IDC_PROF_LOAD,
+    IDC_WATCHDOG, IDC_WATCHMAX,
     IDC_DISP_BAR,                        // display sliders: IDC_DISP_BAR + i
     IDC_SCHED_DISP = IDC_DISP_BAR + 8,   // Schedule tab display boxes: IDC_SCHED_DISP + i
     IDC_SCHED_GPU = IDC_SCHED_DISP + 8,  // Schedule tab GPU boxes: IDC_SCHED_GPU + i
@@ -62,6 +63,9 @@ constexpr int CURVE_POINTS = 5;   // ADLX manual fan curve: 5 (temperature, spee
 HFONT g_font = nullptr, g_mono = nullptr, g_title = nullptr, g_sub = nullptr;
 HWND g_gpu, g_core, g_coremin, g_volt, g_vram, g_memtiming, g_power, g_zerorpm,
      g_skipFan, g_trigger, g_time, g_status;
+// Schedule tab: the watchdog box, how often it may re-apply, and the note under
+// the buttons (its text follows the box).
+HWND g_watchdog, g_watchMax, g_schedNote;
 // Tab strip and its two pages. Each page is a container child window holding
 // that tab's controls; exactly one is visible at a time. Overlapping sibling
 // windows (the first attempt) repaint over each other, so the Live page showed
@@ -298,6 +302,8 @@ void SaveSettings() {
     e(g_volt, L"volt"); e(g_vram, L"vram"); c(g_memtiming, L"memtiming"); e(g_power, L"power");
     c(g_zerorpm, L"zerorpm");
     c(g_trigger, L"trigger"); e(g_time, L"time");
+    RegWrite(L"watchdog", SendMessageW(g_watchdog, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0");
+    e(g_watchMax, L"watchmax");
     RegWrite(L"skipfan", SendMessageW(g_skipFan, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0");
     for (const PickList* L : { &g_sched, &g_prof }) {
         std::wstring ds, gs, fs;
@@ -317,6 +323,8 @@ void LoadSettings() {
     e(g_volt, L"volt"); e(g_vram, L"vram"); c(g_memtiming, L"memtiming"); e(g_power, L"power");
     c(g_zerorpm, L"zerorpm");
     c(g_trigger, L"trigger"); e(g_time, L"time");
+    SendMessageW(g_watchdog, BM_SETCHECK, RegRead(L"watchdog") == L"1" ? BST_CHECKED : BST_UNCHECKED, 0);
+    e(g_watchMax, L"watchmax");
     SendMessageW(g_skipFan, BM_SETCHECK, RegRead(L"skipfan") == L"1" ? BST_CHECKED : BST_UNCHECKED, 0);
     for (PickList* L : { &g_sched, &g_prof }) {
         L->disps = SplitBar(RegRead(L->regDisps));
@@ -1630,11 +1638,44 @@ void ContinueCollect() {
         StartRun(RUN_SHOW, g_pending);
 }
 
+// The watchdog box decides what the rest of the "When" group means: a watchdog
+// lives in the notification area, so it always starts at logon and the trigger
+// is not a choice any more.
+void UpdateWatchState() {
+    const bool on = SendMessageW(g_watchdog, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    EnableWindow(g_trigger, !on);
+    EnableWindow(g_time, !on);
+    EnableWindow(g_watchMax, on);
+    SetWindowTextW(g_schedNote, on
+        ? L"The watchdog starts at logon and applies everything ticked here, then stays in the notification "
+          L"area: when the driver resets the tuning it puts GPU tuning and fan back, at most that many times. "
+          L"It starts as soon as you create the schedule."
+        : L"There is one RadTune task. Creating the schedule again replaces it with what is "
+          L"ticked here. A GPU or display that is not there when the task runs is skipped.");
+}
+
 // One task holds everything ticked on the Schedule tab.
 void OnSchedule() {
     if (g_busy) return;
     std::wstring trigger = Trim(GetText(g_trigger));  // logon | startup | daily
-    if (trigger == L"daily") {
+    if (SendMessageW(g_watchdog, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+        // What the watchdog puts back is GPU tuning and fan: with neither there
+        // would be nothing for it to watch.
+        if (g_sched.gpus.empty() && g_sched.fans.empty()) {
+            MessageBoxW(g_main, L"The watchdog re-applies GPU tuning and fan settings. Tick at least one of them, "
+                                L"or untick Watchdog to schedule the displays alone.", L"RadTune", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        std::wstring times = Trim(GetText(g_watchMax));
+        if (times.empty()) times = L"3";
+        const int n = _wtoi(times.c_str());
+        if (times.find_first_not_of(L"0123456789") != std::wstring::npos || n < 1 || n > 99) {
+            MessageBoxW(g_main, L"For the watchdog, enter how many times it may re-apply the tuning (1 to 99).",
+                        L"RadTune", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        trigger = L"watchdog max=" + std::to_wstring(n);
+    } else if (trigger == L"daily") {
         const std::wstring t = Trim(GetText(g_time));
         if (t.size() != 5 || t[2] != L':') {
             MessageBoxW(g_main, L"For a daily schedule, enter the time as HH:MM (e.g. 09:00).", L"RadTune", MB_OK | MB_ICONWARNING);
@@ -1900,21 +1941,28 @@ void BuildUi(HWND w) {
     BuildPickList(g_sched, au, gy, GW, L" What the schedule re-applies ",
                   L"Displays - a ticked one gets back what it is set to when you press Create schedule:");
     const int wy = gy + SCHED_GROUP_BASE + 10;
-    Below(g_sched, MkGroup(au, L" When (Task Scheduler) ", M, wy, GW, 104));
+    const int whenH = 138;
+    Below(g_sched, MkGroup(au, L" When (Task Scheduler) ", M, wy, GW, whenH));
     int ty = wy + 26;
     Below(g_sched, MkLabel(au, L"Trigger", LBLX, ty + 4, 55));
     g_trigger = Below(g_sched, MkCombo(au, IDC_TRIGGER, 92, ty, 110, { L"logon", L"startup", L"daily" }));
     Below(g_sched, MkLabel(au, L"Time (daily)", 224, ty + 4, 80));
     g_time = Below(g_sched, MkEdit(au, IDC_TIME, 312, ty, 70));
     SetWindowTextW(g_time, L"09:00");
-    ty += 36;
+    ty += 34;
+    g_watchdog = Below(g_sched, Mk(L"BUTTON", L"Watchdog: re-apply when the driver resets the tuning, at most",
+                                   WS_TABSTOP | BS_AUTOCHECKBOX, 0, LBLX, ty, 372, 22, au, IDC_WATCHDOG, g_font));
+    g_watchMax = Below(g_sched, MkEdit(au, IDC_WATCHMAX, LBLX + 376, ty - 1, 36, ES_NUMBER));
+    SetWindowTextW(g_watchMax, L"3");
+    SendMessageW(g_watchMax, EM_SETLIMITTEXT, 2, 0);
+    Below(g_sched, MkLabel(au, L"times", LBLX + 420, ty + 3, 50));
+    ty += 34;
     Below(g_sched, MkButton(au, IDC_SCHEDULE, L"Create schedule", LBLX,       ty, 170, 28));
     Below(g_sched, MkButton(au, IDC_STATUS,   L"Show status",     LBLX + 182, ty, 140, 28));
     Below(g_sched, MkButton(au, IDC_REMOVE,   L"Remove schedule", LBLX + 330, ty, 170, 28));
-    g_autoStatus = Below(g_sched, Mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, M, wy + 104 + 12, GW, 20, au, -1, g_font));
-    Below(g_sched, Mk(L"STATIC", L"There is one RadTune task. Creating the schedule again replaces it with what is "
-                                 L"ticked here. A GPU or display that is not there when the task runs is skipped.",
-                      SS_LEFT, 0, M, wy + 104 + 40, GW, 36, au, -1, g_font));
+    g_autoStatus = Below(g_sched, Mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, M, wy + whenH + 10, GW, 20, au, -1, g_font));
+    // Its text is set by UpdateWatchState: it explains the schedule, or the watchdog.
+    g_schedNote = Below(g_sched, Mk(L"STATIC", L"", SS_LEFT, 0, M, wy + whenH + 34, GW, 52, au, -1, g_font));
 
     // ---- Profile page: save what is ticked to a file, or load a file ----
     HWND pf = g_pageProfile;
@@ -1982,6 +2030,7 @@ void BuildUi(HWND w) {
 
     LoadSettings();
     UpdateFieldState();
+    UpdateWatchState();
     RefreshPickLists();
 }
 
@@ -2159,6 +2208,7 @@ LRESULT CALLBACK WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_READ:     OnReadGpu();  return 0;
         case IDC_APPLY:    OnApply();    return 0;
         case IDC_SCHEDULE: OnSchedule(); return 0;
+        case IDC_WATCHDOG: UpdateWatchState(); return 0;
         case IDC_STATUS:   StartRun(RUN_SHOW, L"-schedule status"); return 0;
         case IDC_REMOVE:   StartRun(RUN_SHOW, L"-schedule remove"); return 0;
         case IDC_PROF_SAVE: OnSaveProfile(); return 0;
