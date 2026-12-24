@@ -7,15 +7,16 @@
 - **GPU control**: AMD **ADLX SDK** (headers under `adlx_sdk/SDK/Include`, not committed — see [deploy.md](deploy.md)).
 - **Platform**: Win32 (`User32` linked; ADLX is loaded dynamically from the installed driver).
 
-## Three executables
+## Four executables
 
-The build produces **three independent exes** from one CMake project. They must ship side by side (the release zip):
+The build produces **four independent exes** from one CMake project. They must ship side by side (the release zip):
 
 - **`RadTune.exe`** — the CLI engine (needs the ADLX SDK). A **console** program on purpose: cmd/PowerShell wait for it and see its exit code, which scripts depend on.
 - **`RadTuneGUI.exe`** — a native Win32 frontend that *shells out* to `RadTune.exe`. It does **not** include or link ADLX, so it builds even without the SDK. See the GUI section below.
 - **`RadTuneTask.exe`** — [src/TaskLauncher.cpp](../src/TaskLauncher.cpp), a ~50-line GUI-subsystem launcher that is what the scheduled task actually runs. It starts `RadTune.exe` with `CREATE_NO_WINDOW`, forwards its arguments verbatim and exits with RadTune's exit code (so Task Scheduler's *Last Run Result* still shows failures). Without it, Task Scheduler starting the console program directly flashed a cmd window at every logon (issue #5). `Scheduler::Install` points the task at it when it sits next to `RadTune.exe`, and falls back to `RadTune.exe` with a warning otherwise. Exit codes of its own: `2` = `RadTune.exe` missing, `3` = could not start it.
+- **`RadTuneWatch.exe`** — [src/Watchdog.cpp](../src/Watchdog.cpp), the notification-area watchdog that `-schedule watchdog` runs at logon. GUI subsystem, one hidden top-level window, a tray icon, timers; every GPU question and every apply is a hidden `RadTune.exe` run on a worker thread whose output it parses. See [automation.md](automation.md#the-watchdog--srcwatchdogcpp).
 
-Architectural rule (keep it): the **CLI is the only thing that talks to ADLX**; the GUI, the task launcher (and any future watchdog) are frontends that build command lines and run `RadTune.exe`.
+Architectural rule (keep it): the **CLI is the only thing that talks to ADLX**; the GUI, the task launcher and the watchdog are frontends that build command lines and run `RadTune.exe`.
 
 ## Repo layout
 
@@ -27,14 +28,16 @@ src/
   ProfileParser.{h,cpp} # hand-rolled string-based parser for Adrenalin-exported XML profiles
   Scheduler.{h,cpp} # Windows Task Scheduler integration (the -schedule verb)
   TaskLauncher.cpp  # RadTuneTask.exe — windowless launcher the scheduled task runs
+  Watchdog.cpp      # RadTuneWatch.exe — notification-area watchdog (re-applies after a driver reset)
 gui/
   RadTuneGui.cpp    # RadTuneGUI.exe — native Win32 form; builds -set/-get/-schedule/-saveprofile/-readprofile and runs RadTune.exe
   RadTuneGui.manifest # requireAdministrator + Common Controls v6
   RadTuneGui.rc     # embeds the manifest + app icon
+  RadTuneWatch.rc   # the watchdog's icon (same .ico)
   RadTune.ico       # multi-size app icon (generated)
 adlx_sdk/           # ADLX SDK (NOT in repo — placeholder only)
 CMakeLists.txt
-build.bat           # one-click build (builds all three exes)
+build.bat           # one-click build (builds all four exes)
 ```
 
 ## GUI — [gui/RadTuneGui.cpp](../gui/RadTuneGui.cpp)
@@ -85,7 +88,8 @@ Plain Win32 + common controls (no ImGui, no .NET — zero extra dependencies). C
 
 - **ADLXHelper** — owns the SDK lifecycle via the global `g_ADLX`. Everything GPU-related goes through the services it exposes.
 - **ProfileParser** — parses AMD Adrenalin `*.xml` performance profiles with a manual string scanner (no XML lib). Reads `<GPU DevID RevID>` then repeated `<FEATURE ID Enabled>` blocks each containing `<STATES>/<STATE ID Value Enabled/>`. Result is a `GPUProfile` with `features` keyed by feature ID. See [ProfileParser.cpp](../src/ProfileParser.cpp).
-- **Scheduler** — pure Win32 + STL, no ADLX. Generates a Task Scheduler XML and registers it with `schtasks`. See [automation.md](automation.md).
+- **Scheduler** — pure Win32 + STL, no ADLX. Generates a Task Scheduler XML and registers it with `schtasks`. The `watchdog` trigger makes the task run `RadTuneWatch.exe` at logon, starts it at once (`schtasks /run`) and, like `remove`, first asks a running watchdog to quit (`RadTuneWatch.exe -quit`). See [automation.md](automation.md).
+- **Reset detection (main.cpp)** — `onreset=check|apply` (`ResetMode`, `ConsumeResetMode`, `ReportFactory`) is parsed in `runSet` and in the XML `-load` branch, and acted on in `RunGpuGroups`: per GPU group that holds settings it prints `gpuN.factory=1|0|unknown` (`IADLXGPUTuningServices::IsAtFactory`) and, in `apply` mode, applies the group only where that is 1. Display jobs are neither resolved nor run. `-reset` calls `ResetToFactory`.
 
 ## Tuning value conventions (important, non-obvious)
 

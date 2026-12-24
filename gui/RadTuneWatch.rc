@@ -1,0 +1,4 @@
+#include <winuser.h>
+
+// Notification-area icon of the watchdog: the application icon, as ID 101.
+101 ICON "RadTune.ico"

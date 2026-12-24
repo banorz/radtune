@@ -2,6 +2,8 @@
 
 A lightweight command-line tool to tune AMD GPU parameters using the AMD ADLX SDK. It allows for quick overclocking, undervolting, and power limit adjustments, as well as loading tuning profiles from XML files.
 
+> **Use at your own risk.** RadTune changes clock, voltage, power and fan settings of your GPU. It only writes values the AMD driver accepts for your card, but an overclock or undervolt can still make a system unstable, crash it or lose unsaved work, and a fan curve that is too low can let the card run hot. RadTune is not affiliated with or endorsed by AMD. It comes with no warranty: you are responsible for the values you apply.
+
 ## Features
 
 - **Query GPU Info**: List all detected AMD GPUs, their VRAM size, type, and current tuning settings.
@@ -12,6 +14,7 @@ A lightweight command-line tool to tune AMD GPU parameters using the AMD ADLX SD
   - **Fan**: Toggle Zero RPM mode.
 - **Display Color**: Per-display color temperature, brightness, contrast, saturation and hue (Adrenalin's "Custom Color"), plus color depth and pixel format.
 - **Profiles**: Save your settings (GPUs and displays) to a RadTune profile file and load them back, or load tuning profiles (`.xml`) exported from AMD Software: Adrenalin Edition, with mapping for undervolting, power limit and fan curve.
+- **Watchdog**: An optional notification-area watchdog that puts the tuning back when the AMD driver resets it (after a driver timeout, a driver update, a resume) - a limited number of times, and never without asking after a crash.
 - **Modern ADLX Integration**: Uses the latest ADLX SDK for compatibility with RDNA 2 (Navi 2x) and RDNA 3 (Navi 3x) architectures.
 
 ## Prerequisites
@@ -234,15 +237,45 @@ RadTune.exe -schedule remove
 
 > The task runs **`RadTuneTask.exe`**, a tiny launcher that starts RadTune hidden, so no console window flashes at logon. Keep it in the same folder as `RadTune.exe` (it is in the release zip). Tasks created by older versions point at `RadTune.exe` directly — run `-schedule` again to get the windowless one.
 
+### 4a. Watchdog: when the driver resets the tuning
+A logon task applies the tuning once. But the AMD driver puts the tuning back to factory settings on its own — after a driver timeout or a crash, after a driver update, on some systems after a resume — and from then on the card runs stock until the next logon. The watchdog covers that:
+
+```bash
+# At logon: apply this, then stay in the notification area and re-apply the GPU part
+# whenever the driver resets it - at most 3 times
+RadTune.exe -schedule watchdog max=3 -set gpu=0 volt=-50 power=10 fancurve=30:20,50:35,62:50,74:70,83:100
+
+# Options go before the command: max=N (re-applies allowed, default 3), interval=S (seconds between checks, default 30)
+RadTune.exe -schedule watchdog max=5 interval=60 -load "C:\my.radtune"
+
+# Try it: reset the tuning by hand and watch the watchdog put it back
+RadTune.exe -reset
+```
+
+`-schedule watchdog` replaces the logon task (there is still only one RadTune task) and starts the watchdog right away. It is **`RadTuneWatch.exe`**, which has to sit next to `RadTune.exe`. What it does:
+
+- **At start** it runs the whole command once, exactly like the logon task: GPU tuning, fan, displays.
+- **Then** every `interval` seconds it asks whether a GPU the command tunes is back at **factory settings**. If one is, it looks again 10 seconds later and re-applies the **GPU tuning and fan** part of the command to that card. Display settings are applied at start only: the driver does not reset them.
+- **It only reacts to factory settings.** If you change a value yourself in Adrenalin or in the GUI, the card is not at factory settings and the watchdog leaves it alone.
+- **It stops after `max` re-applies** (two re-applies are at least a minute apart, and those of the last hour still count after a restart). A reset is often the driver reacting to a crash that the tuning itself caused; re-applying forever would just crash it again. After the limit the card stays at factory settings and a notification says so.
+- **After a session that did not end cleanly** — a crash, a hard reset, a power cut, or the watchdog being killed — it **asks before applying anything** at the next logon. Answer *No* and nothing is applied until you choose **Restart** in its menu.
+
+Its icon in the notification area (it may start in the hidden-icons overflow) has a menu: the current state, **Pause watching / Resume watching**, **Restart** (apply everything again and count from zero), **Open log** and **Quit**. The log is `%LOCALAPPDATA%\RadTune\watchdog.log`. `RadTune.exe -schedule remove` removes the task and stops the watchdog.
+
+`RadTune.exe -reset [gpu=N]` puts the GPU tuning back to factory settings, like the reset in Adrenalin.
+
+> The watchdog cannot tell *why* the driver reset the tuning. If your undervolt or overclock is not stable, the right fix is a milder value — the limit is there so that an unstable tuning ends at factory settings instead of in a crash loop.
+
 ### 5. GUI (RadTuneGUI.exe)
 Prefer not to type commands? `RadTuneGUI.exe` is a small native frontend for the CLI. It builds the same `-set` / `-schedule` commands from a form and runs `RadTune.exe` for you, showing the output.
 
-- Keep `RadTuneGUI.exe` **next to** `RadTune.exe` and `RadTuneTask.exe` (all three land in `build/Release/` and in the release zip); the GUI looks for the CLI in its own folder.
+- Keep `RadTuneGUI.exe` **next to** `RadTune.exe`, `RadTuneTask.exe` and `RadTuneWatch.exe` (all four land in `build/Release/` and in the release zip); the GUI looks for the CLI in its own folder.
 - It requests administrator rights on launch, so the tuning it triggers has the privileges ADLX needs.
 - Six tabs: **Tuning** (clocks, voltage, VRAM, power), **Fan** (Zero RPM and the fan curve — plus min/target speed and acoustic limit on cards that have them), **Display** (per-monitor color sliders, color depth and pixel format), **Profile**, **Schedule** and **Live**.
 - The red button under Tuning and Fan applies **the tab you are looking at** and says so: **Apply tuning** on Tuning, **Apply fan** on Fan. Values on the other tab are not sent.
 - The **Display** tab has its own **Apply to display**, which sends only what you changed. After a color depth or pixel format change it asks whether to keep it and goes back to the previous setting if you don't answer within 15 seconds.
 - The **Schedule** tab is the one place for the logon/startup/daily task. Tick what it should re-apply: **GPU tuning** (the values on the Tuning tab), **Fan** (the values on the Fan tab) and any **display** — each ticked display gets back what it is set to when you press **Create schedule**, so different monitors keep different settings. Tuning and fan are separate boxes, so the task can restore only one of them (e.g. just the fan curve, or everything but the fans when another program drives them). With more than one GPU there is a row per card with its own Tuning and Fan boxes: the one selected on the Tuning tab is scheduled with the values in the form, the others with what they are set to at that moment (so tune each card, then create the schedule once). There is one task; creating it again replaces it. **Show status** / **Remove schedule** manage it.
+- Tick **Watchdog** on the Schedule tab to schedule the [watchdog](#4a-watchdog-when-the-driver-resets-the-tuning) instead of a one-shot task, and say how many times it may re-apply. It always starts at logon, so the trigger is greyed out; it needs GPU tuning or Fan ticked, since that is what it puts back.
 - It **reads the card at startup** — the form shows the GPU's real values without pressing anything. **Read from GPU** re-reads on demand.
 - Fields your card doesn't support are **disabled** (e.g. Core min on RX 9000). The **GPU dropdown** lists your actual cards; the **VRAM mem timing** dropdown lists only the presets *your* card supports.
 - The fan curve is five points (temperature °C → fan speed %). Fill all ten boxes to change it, or clear them all to leave it as it is.
@@ -304,7 +337,10 @@ The recommended way is the one-line `-schedule` command documented above — it 
 - `CMakeLists.txt`: Build configuration.
 - `build.bat`: Windows one-click build script.
 - `.gitignore`: Excludes build artifacts and local settings.
+- `LICENSE`: MIT License (RadTune's own code).
 
 ## License
 
-This project is for educational/demonstration purposes. AMD ADLX SDK is subject to AMD's license terms.
+RadTune is released under the [MIT License](LICENSE).
+
+That license does not cover AMD's code: the ADLX SDK in `adlx_sdk/` (a git submodule) and the three files taken from its samples - `src/ADLXHelper.h`, `src/ADLXHelper.cpp` and `src/WinAPIs.cpp` - are copyright Advanced Micro Devices, Inc. and stay under the ADLX SDK License Agreement that ships with the SDK.

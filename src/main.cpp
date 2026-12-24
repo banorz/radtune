@@ -303,10 +303,14 @@ bool HandleScheduleVerb(int argc, char* argv[], int& exitCode) {
         std::cout << "Usage:\n"
                   << "  RadTune -schedule <trigger> <command>\n"
                   << "  Triggers : logon | startup | daily=HH:MM\n"
+                  << "  Watchdog : RadTune -schedule watchdog [max=N] [interval=seconds] <command>\n"
+                  << "             (at logon, then stays in the notification area and re-applies the GPU\n"
+                  << "              tuning when the driver resets it - at most N times, default 3)\n"
                   << "  Manage   : RadTune -schedule status | remove\n\n"
                   << "Examples:\n"
                   << "  RadTune -schedule logon -set gpu=0 core=2500 volt=1050\n"
                   << "  RadTune -schedule daily=09:00 -load \"C:\\profile.xml\"\n"
+                  << "  RadTune -schedule watchdog max=3 -set gpu=0 volt=-50 power=10\n"
                   << "  RadTune -schedule remove\n";
     };
 
@@ -334,6 +338,8 @@ bool HandleScheduleVerb(int argc, char* argv[], int& exitCode) {
     if (Scheduler::Install(sub, payload, error)) {
         std::cout << "\033[1;32m[+] Scheduled task '" << Scheduler::TASK_NAME
                   << "' created (trigger: " << sub << ").\033[0m" << std::endl;
+        if (sub == "watchdog")
+            std::cout << "    The watchdog has been started: look for the RadTune icon in the notification area." << std::endl;
         std::cout << "    Runs with highest privileges. Verify with: RadTune -schedule status" << std::endl;
         exitCode = 0;
     } else {
@@ -1330,8 +1336,40 @@ bool GpuPresent(IADLXGPUListPtr gpus, int index) {
     return false;
 }
 
+// onreset=check|apply - what the watchdog (RadTuneWatch.exe) adds to the command
+// it was given. A GPU group then only counts where the card's tuning is back at
+// factory settings, the state the AMD driver leaves it in after a crash, a
+// driver update or (on some systems) a resume:
+//   check  reports it and applies nothing
+//   apply  applies the group to the cards that were reset, and only to those
+// Display settings are left out in both: the driver does not reset them.
+enum class ResetMode { Off, Check, Apply };
+
+// Takes arg if it is onreset= and returns true. A bad value clears ok.
+bool ConsumeResetMode(const std::string& arg, ResetMode& mode, bool& ok) {
+    if (arg.rfind("onreset=", 0) != 0) return false;
+    const std::string v = arg.substr(8);
+    if (v == "check") mode = ResetMode::Check;
+    else if (v == "apply") mode = ResetMode::Apply;
+    else {
+        std::cerr << " [!] Invalid value in '" << arg << "' (use onreset=check or onreset=apply)." << std::endl;
+        ok = false;
+    }
+    return true;
+}
+
+// Prints "gpuN.factory=1|0|unknown", the line the watchdog reads. True when the
+// card is at factory settings.
+bool ReportFactory(IADLXGPUPtr gpu, IADLXGPUTuningServicesPtr tuningServices, int index) {
+    adlx_bool factory = false;
+    const bool known = ADLX_SUCCEEDED(tuningServices->IsAtFactory(gpu, &factory));
+    std::cout << "gpu" << index << ".factory=" << (!known ? "unknown" : factory ? "1" : "0") << std::endl;
+    return known && factory;
+}
+
 // Applies every group to its GPU. Returns false if anything failed.
-bool RunGpuGroups(const GpuArgs& ga, IADLXGPUListPtr gpus, IADLXGPUTuningServicesPtr tuningServices) {
+bool RunGpuGroups(const GpuArgs& ga, IADLXGPUListPtr gpus, IADLXGPUTuningServicesPtr tuningServices,
+                  ResetMode reset = ResetMode::Off) {
     static const GpuGroup kDefault;   // no GPU key at all: GPU 0, nothing to apply
     std::vector<const GpuGroup*> todo;
     for (const GpuGroup& g : ga.groups) todo.push_back(&g);
@@ -1340,11 +1378,16 @@ bool RunGpuGroups(const GpuArgs& ga, IADLXGPUListPtr gpus, IADLXGPUTuningService
     bool allOk = true;
     for (const GpuGroup* g : todo) {
         const int index = g->index.value_or(0);
+        if (reset != ResetMode::Off && !g->q.Any()) continue;   // nothing of this card to watch
         if (!GpuPresent(gpus, index)) { allOk = false; continue; }
-        if (todo.size() > 1)
-            std::cout << "\n\033[1;33m[*] GPU " << index << ": " << GpuName(gpus, index) << "\033[0m" << std::endl;
         IADLXGPUPtr gpu;
         gpus->At(index, &gpu);
+        if (reset != ResetMode::Off) {
+            const bool wasReset = ReportFactory(gpu, tuningServices, index);
+            if (reset == ResetMode::Check || !wasReset) continue;
+        }
+        if (todo.size() > 1)
+            std::cout << "\n\033[1;33m[*] GPU " << index << ": " << GpuName(gpus, index) << "\033[0m" << std::endl;
         if (ApplySettings(gpu, tuningServices, g->q).failed > 0) allOk = false;
     }
     return allOk;
@@ -1881,17 +1924,23 @@ int main(int argc, char* argv[]) {
 
         // The -set command, also what -load runs for a RadTune profile.
         // skipFan drops every fan curve first (-load ... fancurve=skip).
-        auto runSet = [&](const std::vector<std::string>& args, bool skipFan) -> int {
+        auto runSet = [&](const std::vector<std::string>& allArgs, bool skipFan) -> int {
             GpuArgs ga;                             // gpu=N core=... groups
             DisplayArgs da;                         // display=... colortemp=... groups
-            bool argsOk = ParseSetArgs(args, ga, da);
+            ResetMode reset = ResetMode::Off;       // onreset=check|apply (the watchdog)
+            bool argsOk = true;
+            std::vector<std::string> args;
+            for (const std::string& a : allArgs)
+                if (!ConsumeResetMode(a, reset, argsOk)) args.push_back(a);
+            if (!ParseSetArgs(args, ga, da)) argsOk = false;
             if (skipFan) for (GpuGroup& g : ga.groups) g.q.fanCurve.reset();
 
             // Which display each group goes to - settled before anything is applied.
             IADLXDisplayServicesPtr displayServices;
             IADLXDisplayListPtr displays;
             std::vector<DisplayJob> jobs;
-            if (argsOk && !ResolveDisplayJobs(da, systemServices, displayServices, displays, jobs))
+            if (argsOk && reset == ResetMode::Off &&
+                !ResolveDisplayJobs(da, systemServices, displayServices, displays, jobs))
                 argsOk = false;
 
             if (!argsOk) {
@@ -1900,6 +1949,8 @@ int main(int argc, char* argv[]) {
                 std::cerr << "[!] Nothing applied - fix the arguments above." << std::endl;
                 return 1;
             }
+            if (reset != ResetMode::Off)
+                return RunGpuGroups(ga, gpus, tuningServices, reset) ? 0 : 1;
             int code = 0;
             // GPU tuning runs unless the command holds display settings only.
             const bool gpuWork = ga.Any() || !da.Any();
@@ -2040,10 +2091,13 @@ int main(int argc, char* argv[]) {
             bool loadFan = true, argsOk = true;
             GpuArgs ga;       // first gpu= : the card the profile goes to; later ones: plain -set groups
             DisplayArgs da;   // a profile holds no display settings; they can ride along as display= groups
+            ResetMode reset = ResetMode::Off;   // onreset=check|apply (the watchdog)
             for (int i = 3; i < argc; ++i) {
                 const std::string a = argv[i];
                 if (a == "fancurve=skip") {
                     loadFan = false;
+                } else if (ConsumeResetMode(a, reset, argsOk)) {
+                    // see ResetMode
                 } else if (ga.Consume(a, argsOk)) {
                     // gpu= or a tuning key (see GpuArgs)
                 } else if (da.Consume(a, argsOk)) {
@@ -2071,7 +2125,8 @@ int main(int argc, char* argv[]) {
             IADLXDisplayServicesPtr displayServices;
             IADLXDisplayListPtr displays;
             std::vector<DisplayJob> jobs;
-            if (argsOk && !ResolveDisplayJobs(da, systemServices, displayServices, displays, jobs))
+            if (argsOk && reset == ResetMode::Off &&
+                !ResolveDisplayJobs(da, systemServices, displayServices, displays, jobs))
                 argsOk = false;
 
             if (!argsOk) {
@@ -2079,17 +2134,56 @@ int main(int argc, char* argv[]) {
                 exitCode = 1;
             } else {
                 if (GpuPresent(gpus, targetGpu)) {
-                    if (!extra.groups.empty())
-                        std::cout << "\n\033[1;33m[*] GPU " << targetGpu << ": " << GpuName(gpus, targetGpu)
-                                  << "\033[0m" << std::endl;
                     IADLXGPUPtr gpu;
                     gpus->At(targetGpu, &gpu);
-                    if (LoadProfileOnGpu(gpu, tuningServices, path, loadFan).failed > 0) exitCode = 1;
+                    // With onreset= the profile only goes to a card that was reset.
+                    bool go = true;
+                    if (reset != ResetMode::Off)
+                        go = ReportFactory(gpu, tuningServices, targetGpu) && reset == ResetMode::Apply;
+                    if (go && !extra.groups.empty())
+                        std::cout << "\n\033[1;33m[*] GPU " << targetGpu << ": " << GpuName(gpus, targetGpu)
+                                  << "\033[0m" << std::endl;
+                    if (go && LoadProfileOnGpu(gpu, tuningServices, path, loadFan).failed > 0) exitCode = 1;
                 } else {
                     exitCode = 1;
                 }
-                if (!extra.groups.empty() && !RunGpuGroups(extra, gpus, tuningServices)) exitCode = 1;
-                if (!RunDisplayJobs(displayServices, displays, jobs, da.confirm)) exitCode = 1;
+                if (!extra.groups.empty() && !RunGpuGroups(extra, gpus, tuningServices, reset)) exitCode = 1;
+                if (reset == ResetMode::Off && !RunDisplayJobs(displayServices, displays, jobs, da.confirm))
+                    exitCode = 1;
+            }
+        } else if (cmd == "-reset") {
+            // Back to factory tuning, like Adrenalin's own reset. Also the way to
+            // try the watchdog: it sees the reset and puts the tuning back.
+            int targetGpu = 0;
+            bool argsOk = true;
+            for (int i = 2; i < argc; ++i) {
+                const std::string a = argv[i];
+                size_t used = 0;
+                try {
+                    if (a.rfind("gpu=", 0) == 0) targetGpu = std::stoi(a.substr(4), &used);
+                } catch (...) {}
+                if (a.rfind("gpu=", 0) != 0 || used == 0 || used != a.size() - 4) {
+                    std::cerr << "[!] Unknown -reset option: " << a << " (expected gpu=N)" << std::endl;
+                    argsOk = false;
+                }
+            }
+            if (!argsOk || !GpuPresent(gpus, targetGpu)) {
+                exitCode = 1;
+            } else {
+                IADLXGPUPtr gpu;
+                gpus->At(targetGpu, &gpu);
+                std::cout << "\033[1;33m[*] Resetting the tuning of GPU " << targetGpu << " ("
+                          << GpuName(gpus, targetGpu) << ") to factory settings...\033[0m" << std::endl;
+                const ADLX_RESULT r = tuningServices->ResetToFactory(gpu);
+                adlx_bool factory = false;
+                tuningServices->IsAtFactory(gpu, &factory);
+                if (ADLX_SUCCEEDED(r) && factory) {
+                    std::cout << " -> Tuning is at factory settings." << std::endl;
+                } else {
+                    std::cerr << " [!] Reset failed (code " << r << ")"
+                              << (ADLX_SUCCEEDED(r) ? ": the card still reports custom tuning." : ".") << std::endl;
+                    exitCode = 1;
+                }
             }
         } else if (cmd == "-set" && argc > 2) {
             exitCode = runSet(std::vector<std::string>(argv + 2, argv + argc), false);
@@ -2112,7 +2206,10 @@ int main(int argc, char* argv[]) {
             std::cout << "  RadTune -load profile.radtune [fancurve=skip] [more -set arguments]" << std::endl;
             std::cout << "  RadTune -saveprofile <file> [-set] <same arguments as -set>   (a RadTune profile: GPUs and displays)" << std::endl;
             std::cout << "  RadTune -readprofile <file> [fancurve=skip]                   (what a profile asks for; nothing is applied)" << std::endl;
+            std::cout << "  RadTune -reset [gpu=N]        (GPU tuning back to factory settings)" << std::endl;
             std::cout << "  RadTune -schedule <logon|startup|daily=HH:MM> <-set ...|-load ...>" << std::endl;
+            std::cout << "  RadTune -schedule watchdog [max=N] [interval=seconds] <-set ...|-load ...>" << std::endl;
+            std::cout << "               (re-applies the GPU tuning when the driver resets it; see the README)" << std::endl;
             std::cout << "  RadTune -schedule status | remove" << std::endl;
             exitCode = 1;   // unknown verb
         }

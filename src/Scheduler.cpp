@@ -74,6 +74,15 @@ std::string TaskCommandPath(bool& windowless) {
     return windowless ? launcher : exe;
 }
 
+// RadTuneWatch.exe next to us, or empty when it is not there.
+std::string WatchdogPath() {
+    const std::string exe = GetExePath();
+    const size_t slash = exe.find_last_of("\\/");
+    const std::string path =
+        (slash == std::string::npos ? std::string() : exe.substr(0, slash + 1)) + "RadTuneWatch.exe";
+    return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES ? path : std::string();
+}
+
 std::string TempXmlPath() {
     char tmp[MAX_PATH] = { 0 };
     GetTempPathA(MAX_PATH, tmp);
@@ -115,12 +124,15 @@ bool BuildTriggerXml(const std::string& trigger, std::string& triggerXml, std::s
 // Unicode string before passing it to the XML parser; declaring UTF-8 at that
 // point makes MSXML try (and fail) to switch encodings. Microsoft's schtasks
 // XML examples likewise use a declaration without an encoding attribute.
-std::string BuildTaskXml(const std::string& triggerXml, const std::string& exePath, const std::string& args) {
+std::string BuildTaskXml(const std::string& triggerXml, const std::string& exePath, const std::string& args,
+                         bool watchdog) {
     std::ostringstream xml;
     xml << "<?xml version=\"1.0\"?>\n"
         << "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n"
         << "  <RegistrationInfo>\n"
-        << "    <Description>Re-applies AMD GPU tuning automatically (RadTune)</Description>\n"
+        << "    <Description>" << (watchdog
+               ? "Applies AMD GPU tuning at logon and re-applies it when the driver resets it (RadTune watchdog)"
+               : "Re-applies AMD GPU tuning automatically (RadTune)") << "</Description>\n"
         << "  </RegistrationInfo>\n"
         << "  <Triggers>\n" << triggerXml << "  </Triggers>\n"
         << "  <Principals>\n"
@@ -147,7 +159,8 @@ std::string BuildTaskXml(const std::string& triggerXml, const std::string& exePa
     return xml.str();
 }
 
-// Runs a schtasks command and returns its exit code. We use CreateProcess with
+// Runs a command (schtasks, or RadTuneWatch.exe -quit) and returns its exit
+// code. We use CreateProcess with
 // STARTF_USESTDHANDLES (inheriting our own std handles) rather than std::system:
 // when RadTune runs under the GUI (no console, stdout redirected to a pipe),
 // std::system's child does NOT reliably inherit that pipe, so schtasks output
@@ -155,7 +168,7 @@ std::string BuildTaskXml(const std::string& triggerXml, const std::string& exePa
 // handles explicitly makes schtasks write to wherever RadTune's stdout points
 // (the GUI pipe, or the console when run directly). CreateProcess only parses
 // the first token for the executable, so quoted paths in the args are preserved.
-int RunSchtasks(const std::string& cmdline) {
+int RunCommand(const std::string& cmdline) {
     STARTUPINFOA si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
@@ -176,32 +189,82 @@ int RunSchtasks(const std::string& cmdline) {
     return (int)code;
 }
 
+// Asks a running watchdog to quit (it waits for it). The task that started it
+// is gone or replaced by then, so nothing brings it back until the next logon.
+void StopWatchdog() {
+    const std::string watch = WatchdogPath();
+    if (!watch.empty()) RunCommand("\"" + watch + "\" -quit");
+}
+
+// max=N and interval=S, the watchdog's own options. RadTuneWatch.exe checks
+// them again; refusing them here puts the error where the user is looking.
+bool CheckWatchdogOption(const std::string& opt, std::string& error) {
+    struct Opt { std::string key; int lo, hi; };
+    static const Opt kOpts[] = { { "max=", 1, 99 }, { "interval=", 5, 3600 } };
+    for (const Opt& o : kOpts) {
+        if (opt.rfind(o.key, 0) != 0) continue;
+        const std::string v = opt.substr(o.key.size());
+        int n = -1;
+        try {
+            size_t used = 0;
+            n = std::stoi(v, &used);
+            if (used != v.size()) n = -1;
+        } catch (...) {}
+        if (n >= o.lo && n <= o.hi) return true;
+        error = "Invalid watchdog option '" + opt + "' (" + o.key + std::to_string(o.lo) + ".." +
+                std::to_string(o.hi) + ").";
+        return false;
+    }
+    error = "Unknown watchdog option '" + opt + "' (use max=N and interval=seconds before -set or -load).";
+    return false;
+}
+
 } // namespace
 
 namespace Scheduler {
 
-bool Install(const std::string& trigger, const std::vector<std::string>& payload, std::string& error) {
-    if (payload.empty()) {
+bool Install(const std::string& trigger, const std::vector<std::string>& fullPayload, std::string& error) {
+    const bool watchdog = (trigger == "watchdog");
+
+    // The watchdog's own options come before the command.
+    std::vector<std::string> payload = fullPayload;
+    size_t options = 0;
+    if (watchdog) {
+        while (options < payload.size() && !payload[options].empty() && payload[options][0] != '-') {
+            if (!CheckWatchdogOption(payload[options], error)) return false;
+            ++options;
+        }
+    }
+    if (payload.size() <= options) {
         error = "Nothing to schedule: provide a -set or -load command after the trigger.";
         return false;
     }
-    const std::string& verb = payload[0];
+    const std::string& verb = payload[options];
     if (verb != "-set" && verb != "-load") {
         error = "Scheduled command must start with -set or -load (got '" + verb + "').";
         return false;
     }
 
+    // A watchdog lives in the notification area, so it starts when someone logs on.
     std::string triggerXml;
-    if (!BuildTriggerXml(trigger, triggerXml, error))
+    if (!BuildTriggerXml(watchdog ? "logon" : trigger, triggerXml, error))
         return false;
 
     bool windowless = false;
-    const std::string command = TaskCommandPath(windowless);
-    if (!windowless)
+    std::string command = TaskCommandPath(windowless);
+    if (watchdog) {
+        command = WatchdogPath();
+        if (command.empty()) {
+            error = "RadTuneWatch.exe not found next to RadTune.exe - the watchdog needs it. "
+                    "Keep the files from the release zip together.";
+            return false;
+        }
+    } else if (!windowless) {
         std::cout << "[i] RadTuneTask.exe not found next to RadTune.exe - the task will flash a "
                      "console window each time it runs. Keep the files from the release zip together."
                   << std::endl;
-    const std::string xml = BuildTaskXml(triggerXml, command, JoinPayload(payload));
+    }
+    const std::string xml = BuildTaskXml(triggerXml, command, JoinPayload(payload), watchdog);
     const std::string xmlPath = TempXmlPath();
     {
         std::ofstream f(xmlPath, std::ios::binary | std::ios::trunc);
@@ -214,7 +277,7 @@ bool Install(const std::string& trigger, const std::vector<std::string>& payload
 
     const std::string cmd =
         "schtasks /create /tn \"" + std::string(TASK_NAME) + "\" /xml \"" + xmlPath + "\" /f";
-    const int rc = RunSchtasks(cmd);
+    const int rc = RunCommand(cmd);
     std::remove(xmlPath.c_str());
 
     if (rc != 0) {
@@ -228,21 +291,29 @@ bool Install(const std::string& trigger, const std::vector<std::string>& payload
                      "from an elevated (Administrator) console.";
         return false;
     }
-    return true;
-}
 
-bool Remove(std::string& error) {
-    const std::string cmd = "schtasks /delete /tn \"" + std::string(TASK_NAME) + "\" /f";
-    if (RunSchtasks(cmd) != 0) {
-        error = "Could not delete the task. It may not exist, or admin rights are required.";
+    // The task was replaced: a watchdog still running holds the previous command.
+    StopWatchdog();
+    if (watchdog && RunCommand("schtasks /run /tn \"" + std::string(TASK_NAME) + "\"") != 0) {
+        error = "The task was created, but the watchdog could not be started now. It starts at the next logon.";
         return false;
     }
     return true;
 }
 
+bool Remove(std::string& error) {
+    const std::string cmd = "schtasks /delete /tn \"" + std::string(TASK_NAME) + "\" /f";
+    if (RunCommand(cmd) != 0) {
+        error = "Could not delete the task. It may not exist, or admin rights are required.";
+        return false;
+    }
+    StopWatchdog();
+    return true;
+}
+
 void Status() {
     const std::string cmd = "schtasks /query /tn \"" + std::string(TASK_NAME) + "\" /v /fo LIST";
-    if (RunSchtasks(cmd) != 0) {
+    if (RunCommand(cmd) != 0) {
         std::cout << "\n[i] No scheduled task named \"" << TASK_NAME
                   << "\" exists yet. Use \"Create schedule\" to add one." << std::endl;
     }
